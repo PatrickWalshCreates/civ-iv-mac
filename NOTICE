@@ -1,0 +1,13 @@
+Civ IV for Mac
+An unofficial fan project that lets owners of Sid Meier's Civilization IV: The Complete Edition play it on Apple silicon Macs.
+
+The translator, the runtime and the launcher are Copyright (C) 2026 PatrickWalshCreates and are licensed under the
+GNU General Public License, version 3 or later (see LICENSE).
+
+No part of the games is included. Sid Meier's Civilization IV, Warlords, Beyond the Sword and Colonization, their
+names, pictures, music and code belong to their owners (Firaxis Games, Take-Two Interactive and others). The launcher
+works only with the player's own copy, and what it builds from that copy stays on the player's Mac and must not be
+passed on. The pictures that the launcher shows before a build are its own drawings.
+
+This project is not affiliated with, endorsed by or supported by Firaxis Games, 2K, Take-Two Interactive or GOG.
+It uses no third-party libraries: only Apple's frameworks and, while building, Apple's Command Line Tools.

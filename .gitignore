@@ -1,0 +1,10 @@
+# Your installer, and everything made from it, stay on your computer
+*.exe
+*.bin
+*.dll
+*.app/
+*.dmg
+work/
+.DS_Store
+__pycache__/
+*.o
