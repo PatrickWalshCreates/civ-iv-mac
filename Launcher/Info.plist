@@ -5,8 +5,8 @@
 <key>CFBundleName</key><string>Civ IV for Mac</string>
 <key>CFBundleIdentifier</key><string>civ4mac.launcher</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1.1</string>
+<key>CFBundleVersion</key><string>2</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSArchitecturePriority</key><array><string>arm64</string></array>
@@ -15,9 +15,9 @@
 <key>NSHighResolutionCapable</key><true/>
 <key>NSHumanReadableCopyright</key><string>Unofficial fan project, GPL-3.0-or-later. Not affiliated with Firaxis Games, 2K or GOG. No game files included.</string>
 <key>CFBundleDocumentTypes</key><array><dict>
-<key>CFBundleTypeName</key><string>GOG offline installer</string>
+<key>CFBundleTypeName</key><string>GOG offline installer or mod</string>
 <key>CFBundleTypeRole</key><string>Viewer</string>
 <key>LSHandlerRank</key><string>None</string>
-<key>CFBundleTypeExtensions</key><array><string>exe</string><string>bin</string></array>
+<key>CFBundleTypeExtensions</key><array><string>exe</string><string>bin</string><string>zip</string><string>7z</string><string>rar</string></array>
 </dict></array>
 </dict></plist>

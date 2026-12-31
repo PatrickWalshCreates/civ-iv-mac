@@ -149,7 +149,29 @@ void mac_pinch(double m) {                                  // for tests: a pinc
         NSEvent *e = [NSEvent eventWithCGEvent:c]; CFRelease(c); mac_testing = true; if (e.type == NSEventTypeMagnify) [view magnifyWithEvent:e]; else logf_("[pinch] not a pinch: %lu", (unsigned long)e.type); mac_testing = false;
     });
 }
-void mac_show(bool on) { if (env("CIV_DRIVE") && !env("CIV_SHOW")) return; on_main(^{ if (on == shown_) return; shown_ = on; if (on) { [win makeKeyAndOrderFront:nil]; [win makeFirstResponder:view]; [NSApp activateIgnoringOtherApps:YES]; } else [win orderOut:nil]; }); }
+// Until the game's own window shows (a large mod loads for minutes): what is loading, and the text of the game's splash, which itself isn't drawn.
+static NSPanel *loading; static NSTextField *loading_text; static bool loading_over;
+static NSTextField *line(NSString *s, NSFont *f, NSColor *c, double y, double h) {
+    NSTextField *t = [NSTextField labelWithString:s]; t.font = f; t.textColor = c; t.alignment = NSTextAlignmentCenter; t.lineBreakMode = NSLineBreakByTruncatingMiddle; t.frame = NSMakeRect(24, y, 412, h); [loading.contentView addSubview:t]; return t;
+}
+static void loading_end(void) { loading_over = true; [loading orderOut:nil]; loading = nil; loading_text = nil; }
+static void loading_begin(void) {
+    if (loading_over || shown_ || (env("CIV_DRIVE") && !env("CIV_SHOW"))) return;
+    NSString *mod = nil; for (NSString *a in NSProcessInfo.processInfo.arguments) if ([a.lowercaseString hasPrefix:@"mod="]) mod = [[a substringFromIndex:4] stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\\/\" "]];
+    NSColor *gold = [NSColor colorWithSRGBRed:0.90 green:0.72 blue:0.36 alpha:1], *pale = [NSColor colorWithSRGBRed:1 green:0.93 blue:0.74 alpha:1];
+    loading = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 460, 262) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
+    loading.releasedWhenClosed = NO; loading.hidesOnDeactivate = NO; loading.titlebarAppearsTransparent = YES; loading.titleVisibility = NSWindowTitleHidden; loading.movableByWindowBackground = YES;
+    loading.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]; loading.backgroundColor = [NSColor colorWithSRGBRed:0.05 green:0.065 blue:0.105 alpha:1];
+    NSString *name = NSBundle.mainBundle.infoDictionary[@"CFBundleName"] ?: @"Civilization IV"; loading.title = [@"Loading " stringByAppendingString:mod ?: name];
+    NSImageView *i = [NSImageView imageViewWithImage:NSApp.applicationIconImage]; i.frame = NSMakeRect(190, 160, 80, 80); [loading.contentView addSubview:i];
+    line(mod ?: name, [NSFont fontWithName:@"Palatino-Bold" size:22] ?: [NSFont boldSystemFontOfSize:21], pale, 120, 30);
+    NSProgressIndicator *p = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(90, 94, 280, 16)]; p.style = NSProgressIndicatorStyleBar; p.indeterminate = YES; [loading.contentView addSubview:p]; [p startAnimation:nil];
+    loading_text = line(@"Loading…", [NSFont systemFontOfSize:13], gold, 64, 18);
+    line(mod ? @"A large mod can take a few minutes. It is still working." : @"", [NSFont systemFontOfSize:12], [NSColor colorWithWhite:1 alpha:0.7], 30, 18);
+    [loading center]; [loading makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
+}
+void mac_loading(const char *t) { NSString *s = @(t); if (s.length) on_main(^{ loading_text.stringValue = s; }); }
+void mac_show(bool on) { if (env("CIV_DRIVE") && !env("CIV_SHOW")) return; on_main(^{ if (on == shown_) return; shown_ = on; if (on) { loading_end(); [win makeKeyAndOrderFront:nil]; [win makeFirstResponder:view]; [NSApp activateIgnoringOtherApps:YES]; } else [win orderOut:nil]; }); }
 void *mac_layer(void) { return (__bridge void *)layer; }
 void mac_cursor(const u8 *px, int w, int h, int hx, int hy) {
     NSCursor *c = nil;
@@ -208,6 +230,7 @@ int mac_main(void) {
         view = [[GameView alloc] initWithFrame:NSMakeRect(0, 0, 1024, 768)]; view.wantsLayer = YES; win.contentView = view;
         pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64 << 20); pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INTERACTIVE, 0); pthread_t t; pthread_create(&t, &at, game_thread, NULL);
         busy = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep reason:@"The game goes on while its window is hidden"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ loading_begin(); });
         [NSApp run];
     }
     return 0;

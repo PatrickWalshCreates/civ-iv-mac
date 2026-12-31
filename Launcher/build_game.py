@@ -118,10 +118,20 @@ def modules_of(files, game):
     found += [(d3dx, '../DirectX/' + d3dx, 0x1c000000), ('d3dx9_31.dll', '../DirectX/d3dx9_31.dll', 0x1c800000)]
     # Windows brings msxml3; Beyond the Sword comes with a copy, and so does Colonization, but one that needs far more of Windows
     found.append(('msxml3.dll', '../Civ4/Beyond the Sword/msxml3.dll' if root == 'Civ4Colonization' else 'Beyond the Sword/msxml3.dll', 0x1d000000))
+    # what the games' Python loads when a mod's scripts ask for it; Beyond the Sword uses those of Warlords
+    system = ('Warlords/' if sub else '') + 'Assets/Python/System/'
+    found += [('_socket.pyd', system + '_socket.pyd', 0x1f000000), ('unicodedata.pyd', system + 'unicodedata.pyd', 0x1f100000)]
     for _, file, _ in found:
         if not (here / file).is_file():
             raise Problem('“%s” is missing from the unpacked installer. Build again from the installer.' % Path(file).name)
     return found
+
+
+def mod_marks(files, game):
+    """What the launcher's Mods page compares with the Mods folder: each mod's own library, and whether it is in the game."""
+    here = files / game[2]
+    rows = [(here / f, True) for n, f, _ in modules_of(files, game) if n == 'CvGameCoreDLL.dll'][1:] + [(p, False) for p in left_out if (here / game[3] / 'Mods') in p.parents]
+    return ''.join('%s\t%s\t%s\n' % (hashlib.sha256(p.read_bytes()).hexdigest(), 'yes' if fine else 'no', p.parent.parent.name) for p, fine in sorted(rows))
 
 
 def table_source(files, game, names, header):
@@ -231,6 +241,7 @@ def make_app(resources, build, files, game, names, objects):
         'NSLocalNetworkUsageDescription': 'To find and join games on your network.'}))
     shutil.copy(make_icon(resources, build, id_, files), contents / 'Resources/AppIcon.icns')
     shutil.copy(resources / 'build.txt', contents / 'Resources/build.txt')
+    (contents / 'Resources/mods.txt').write_text(mod_marks(files, game), encoding='utf-8')
     for f in ('LICENSE.txt', 'NOTICE.txt'):
         shutil.copy(resources / f, contents / 'Resources')
     run(['codesign', '--force', '--sign', '-', new], 'Signing the app failed.')

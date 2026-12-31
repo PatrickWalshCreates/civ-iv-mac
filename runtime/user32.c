@@ -234,6 +234,10 @@ API(user32, FindWindowA, 2) { return 0; }                    // looks for a seco
 API(user32, GetForegroundWindow, 0) { return app_active ? mainw : 0; }
 API(user32, SetForegroundWindow, 1) { Win *w = win(a[0]); if (w && w->visible && !w->parent) activate(a[0]); return 1; }
 API(user32, GetActiveWindow, 0) { return app_active ? active : 0; }
+// Mods look for the game's window this way. The callback may open or close windows.
+static u32 each_window(u32 call, u32 with) { for (int k = 1; k < 256; k++) if (wins[k].used && !wins[k].parent && !guest_call(call, 2, HW(k), with)) return 0; return 1; }
+API(user32, EnumWindows, 2) { return each_window(a[0], a[1]); }
+API(user32, EnumThreadWindows, 3) { return each_window(a[1], a[2]); }
 API(user32, GetTopWindow, 1) { return 0; }
 API(user32, GetWindow, 2) { return 0; }
 API(user32, GetParent, 1) { Win *w = win(a[0]); return w ? w->parent : 0; }
@@ -262,7 +266,7 @@ API(user32, GetWindowLongA, 2) { Win *w = win(a[0]); if (w && w->dialog && a[1] 
 API(user32, SetWindowLongA, 3) { Win *w = win(a[0]); u32 *s = w ? slot(w, a[1]) : NULL; if (!s) return 0; if (w->dialog && a[1] == 0) w->result = a[2]; u32 o = *s; *s = a[2]; return o; }
 API(user32, GetClassLongA, 2) { Win *w = win(a[0]); if (!w || !w->cls) return 0; switch ((i32)a[1]) { case -12: return w->cls->cursor; case -14: return w->cls->icon; case -10: return w->cls->brush; case -26: return w->cls->style; case -24: return w->cls->proc; } return 0; }
 API(user32, SetClassLongA, 3) { Win *w = win(a[0]); if (!w || !w->cls) return 0; u32 *s = (i32)a[1] == -12 ? &w->cls->cursor : (i32)a[1] == -14 ? &w->cls->icon : (i32)a[1] == -10 ? &w->cls->brush : NULL; if (!s) return 0; u32 o = *s; *s = a[2]; return o; }
-static u32 set_text(u32 h, u32 p, bool wide) { Win *w = win(h); char t[256]; if (!w) return 0; snprintf(w->text, 256, "%s", text_(p, wide, t, 256)); if (h == mainw) mac_title(w->text); return 1; }
+static u32 set_text(u32 h, u32 p, bool wide) { Win *w = win(h); char t[256]; if (!w) return 0; snprintf(w->text, 256, "%s", text_(p, wide, t, 256)); if (h == mainw) mac_title(w->text); else if (win(w->parent) && win(w->parent)->dialog) mac_loading(w->text); return 1; }
 API(user32, SetWindowTextA, 2) { return set_text(a[0], a[1], false); }
 API(user32, SetWindowTextW, 2) { return set_text(a[0], a[1], true); }
 API(user32, GetWindowTextA, 3) { Win *w = win(a[0]); return w ? put_a(w->text, S(a[1]), a[2]) : 0; }

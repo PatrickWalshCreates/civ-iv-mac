@@ -39,6 +39,7 @@ struct Title: Identifiable, Equatable {
         if ProcessInfo.processInfo.environment["CIV_TRACE_LAUNCHER"] != nil { FileHandle.standardError.write(Data("[launcher] \(text)\n".utf8)) }
     }
 
+    var refreshed: () -> Void = {} { didSet { refreshed() } }
     init() { refresh() }
 
     func refresh() {
@@ -47,6 +48,7 @@ struct Title: Identifiable, Equatable {
         built = Set(Title.all.filter { disk.isExecutableFile(atPath: $0.program.path) }.map(\.id))
         outdated = current != nil && Title.all.contains { built.contains($0.id) && stamp($0.app.appendingPathComponent("Contents/Resources/build.txt")) != current }
         art = built.isEmpty ? [:] : SceneArt.load(from: Self.files)
+        refreshed()
     }
 
     /// For pictures of the window (--shot).
@@ -153,12 +155,12 @@ struct Title: Identifiable, Equatable {
 
     // MARK: Playing
 
-    func play(_ title: Title, _ settings: Settings) {
+    func play(_ title: Title, _ settings: Settings, mod: String? = nil) {
         guard !busy, built.contains(title.id) else { return }
         problem = nil
         if let open = running(title) { open.activate(); NSApp.terminate(nil); return }
         let p = Process()
-        p.executableURL = title.program
+        p.executableURL = title.program; p.arguments = mod.map { ["mod=\\" + $0] } ?? []
         var environment = ProcessInfo.processInfo.environment
         environment.merge(settings.environment) { $1 }
         environment["CIV_LAUNCHER"] = Bundle.main.executablePath // opened again with --crashed (runtime/main.c)

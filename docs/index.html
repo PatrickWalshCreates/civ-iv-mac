@@ -47,7 +47,7 @@ h1{font-size:clamp(3rem,8.4vw,7.6rem);letter-spacing:-.02em;line-height:.93;text
 .tell h3{font-size:clamp(2rem,3.5vw,3.5rem)}
 .tell p{margin-top:16px;max-width:30em}
 .year{font:700 1.15rem var(--serif);opacity:.85;margin:0 0 8px!important}
-#civ4{--c:#8a4b1c;--t:#fff3df}#warlords{--c:#5d1a1c;--t:#ffe9df}#bts{--c:#e2bd76;--t:#2b1905}#colonization{--c:#24483b;--t:#eaf6e6}
+#civ4{--c:#8a4b1c;--t:#fff3df}#warlords{--c:#5d1a1c;--t:#ffe9df}#bts{--c:#e2bd76;--t:#2b1905}#colonization{--c:#24483b;--t:#eaf6e6}#mods{--c:#3b2b4a;--t:#f6ecff}
 
 .world{position:relative;display:flex;align-items:flex-end;min-height:max(420px,min(80svh,56vw));padding:0 var(--side) clamp(28px,5vw,72px);isolation:isolate}
 .world>img{position:absolute;inset:0;z-index:-2;width:100%;height:100%;object-fit:cover}
@@ -77,7 +77,7 @@ footer p+p{margin-top:12px}
 @media(max-width:820px){
 .words,.start .in,.facts .in,.game,.game:nth-of-type(even){grid-template-columns:minmax(0,1fr)}
 .game .shot,.game:nth-of-type(even) .shot{order:-1}
-.shot img{min-height:0;aspect-ratio:4/3}
+.shot img{min-height:0;aspect-ratio:4/3}#mods img{aspect-ratio:2000/1336}
 .harbor{padding-top:44svh}.harbor>img{height:58svh}
 .get{display:block;text-align:center}
 }
@@ -92,7 +92,7 @@ footer p+p{margin-top:12px}
 <div>
 <p class="lead">Civilization IV: The Complete Edition, running natively on your Apple silicon Mac. All four games, made from the installer you already own.</p>
 <a class="get" data-repo="releases/latest/download/Civ-IV-Mac.dmg" href="https://github.com/PatrickWalshCreates/civ-iv-mac/releases/latest/download/Civ-IV-Mac.dmg">Download for Mac</a>
-<p class="small"><a id="version" data-repo="releases/latest" href="https://github.com/PatrickWalshCreates/civ-iv-mac/releases/latest">Version 0.1.0</a>, free. For macOS 15 or later.</p>
+<p class="small"><a id="version" data-repo="releases/latest" href="https://github.com/PatrickWalshCreates/civ-iv-mac/releases/latest">Version 0.1.1</a>, free. For macOS 15 or later.</p>
 </div>
 </div>
 </header>
@@ -126,6 +126,11 @@ footer p+p{margin-top:12px}
 <p>Pinch the trackpad to go from a single worker to the whole world, drawn with Metal at your display’s full resolution.</p></div>
 </section>
 
+<section class="game" id="mods">
+<div class="tell"><p class="year">Mods</p><h3>Bring your mods</h3><p>Every game has its own Mods page. Drop in a mod as you downloaded it, choose it and press Play. If it brings its own game library, the launcher builds that in for you.</p></div>
+<figure class="shot"><img src="mods.jpg" width="2000" height="1336" loading="lazy" alt="The launcher’s Mods page for Beyond the Sword, with an added mod chosen and the game’s own mods below"></figure>
+</section>
+
 <section class="start" id="start"><div class="in">
 <div>
 <h2>Your first turn</h2>
@@ -154,8 +159,9 @@ footer p+p{margin-top:12px}
 <ul>
 <li>The original rules, AI, art, music and scenarios. Only the Windows parts underneath are new.</li>
 <li>Full screen or a window. Pinch or scroll to zoom, with ⌘ working as Ctrl and ⌥ as Alt.</li>
-<li>Mods. Put one in the Mods folder, then choose Build Again with Added Mods if it brings its own game library.</li>
-<li>A first release. Internet and network games haven’t been tested, and neither has every scenario. If something breaks, <a data-repo="issues" href="https://github.com/PatrickWalshCreates/civ-iv-mac/issues">please report it</a>.</li>
+<li>Mods run, but one that patches the program file itself has those patches left out. Large mods can take a few minutes to load.</li>
+<li>Updates. The launcher tells you about a new version, installs it when you say so and builds your games again. Saves and mods stay.</li>
+<li>An early release. Internet and network games haven’t been tested, and neither has every scenario. If something breaks, <a data-repo="issues" href="https://github.com/PatrickWalshCreates/civ-iv-mac/issues">please report it</a>.</li>
 </ul>
 </div>
 </div></section>

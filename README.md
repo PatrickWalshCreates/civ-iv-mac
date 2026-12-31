@@ -9,7 +9,10 @@ programs for your Mac, on your Mac. No emulator, no Rosetta, and no game files i
 - All four games are 64-bit Apple silicon programs, drawn with Metal
 - Full screen at your display's own resolution, or in a window
 - Pinch or scroll with two fingers on the trackpad to zoom
-- Saves, scenarios and the mods that come with the games. Other mods work too: add one, then choose Build Again with Added Mods
+- Saves, scenarios and the mods that come with the games
+- A Mods page for each game: drop in a zip, 7z, rar or folder, and choose what to play. A mod that brings its own game library is
+  built in for you
+- The launcher finds new versions, installs them when you say so, and builds your games again. Saves and mods stay
 - Your saves are ordinary Civ IV saves, in a folder that the launcher opens for you
 
 ## You need
@@ -25,6 +28,10 @@ programs for your Mac, on your Mac. No emulator, no Rosetta, and no game files i
 Internet and network games, and long matches played by hand to the end. The old online service that the games used is gone.
 If something is wrong, please open an issue and say which game it was. Its `game.log` is in the folder that the launcher's
 More menu (…) opens with Show Saves and Settings.
+
+In Realism Invictus the computer has played nearly 300 turns, but nobody has played it through. Few other added mods have been tried. A mod that patches
+the program file itself can't do that here: those patches are left out, and the rest of the mod runs. Each game has about 3 GB of memory
+for itself, as a 32-bit Windows game does. Large mods can take a few minutes to load.
 
 ## Building it
 

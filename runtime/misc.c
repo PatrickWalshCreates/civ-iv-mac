@@ -45,6 +45,10 @@ static void reg_load(void) {
         reg_put(k, n, atoi(t), b, m);
     }
     if (f) fclose(f);
+    // where mods built on BUG, and some map scripts, look for the player's documents
+    static const char *folders[][2] = {{"Personal", "C:\\Users\\Player\\Documents"}, {"AppData", "C:\\Users\\Player\\AppData"}, {"Local AppData", "C:\\Users\\Player\\LocalAppData"}};
+    for (int k = 0; k < 3; k++) for (int u = 0; u < 2; u++)
+        reg_put(u ? "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders" : "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", folders[k][0], 1, folders[k][1], (u32)strlen(folders[k][1]) + 1);
 }
 static void reg_save(void) {
     char p[1200]; FILE *f = fopen(reg_file(p, sizeof p), "w");
@@ -345,6 +349,10 @@ SOCK(19, 4) { ssize_t r; UNLOCKED(r = send(FD(a[0]), P(a[1]), a[2], fl_(a[3])));
 SOCK(20, 6) { struct sockaddr_in s = in_(a[4]); ssize_t r; UNLOCKED(r = sendto(FD(a[0]), P(a[1]), a[2], fl_(a[3]), (void *)&s, sizeof s)); return sres(r); }
 SOCK(22, 2) { return sres(shutdown(FD(a[0]), a[1])); }
 static u32 sock_(u32 af, u32 type) { if (af != 2) { werr = 10047; return INVALID; } int r = socket(AF_INET, type == 2 ? SOCK_DGRAM : SOCK_STREAM, 0); if (r < 0) return sres(r); int on = 1; setsockopt(r, SOL_SOCKET, SO_NOSIGPIPE, &on, 4); return r + 0x1000; }
+SOCK(51, 3) { werr = 11004; return 0; }                     // gethostbyaddr, getprotobyname, getservbyname, getservbyport: only a mod's scripts could ask
+SOCK(53, 1) { werr = 11004; return 0; }
+SOCK(55, 2) { werr = 11004; return 0; }
+SOCK(56, 2) { werr = 11004; return 0; }
 SOCK(23, 3) { return sock_(a[0], a[1]); }
 API(ws2_32, WSASocketA, 6) { return sock_(a[0], a[1]); }
 API(ws2_32, WSAIoctl, 9) { werr = 10022; return INVALID; }

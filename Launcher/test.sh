@@ -48,15 +48,39 @@ kill -SEGV $b; until_in "$log" 'launcher\] problem' 20
 check 'a crash reopens the launcher' 'pgrep -f "$A/Contents/MacOS/.*--crashed" >/dev/null && [ -s "${log%/*}/last-crash.log" ]'
 kill $(pgrep -f "$A/Contents/MacOS/.*--crashed")
 
-# Building again without the installer: with an added mod, and with one whose library is broken.
-M="$home/Files/Civ4/Beyond the Sword/Mods"; cp -R "$M/The Road to War" "$M/My Mod"; mkdir -p "$M/Broken/Assets"; echo nonsense >"$M/Broken/Assets/CvGameCoreDLL.dll"
-: >"$T/trace"; SECONDS=0; run "$L" --build -; until_in "$T/trace" 'launcher\] ready' 300
-check "built again without the installer in ${SECONDS}s, with the added mod" 'strings -a "$home/Games/Civilization IV Beyond the Sword.app/Contents/MacOS/bts" | grep -q "My Mod/Assets"'
-check 'a broken mod is named and left out' 'grep -q "problem: The mod library of “Broken”" "$T/trace"'
-kill $pid; wait $pid 2>/dev/null
+# Mods, through the launcher: a zip that names its game, one for Colonization (which has no Mods folder of its own), and one whose library is broken.
+add() { : >"$T/trace"; run "$L" -game "$1" --add "$2"; until_in "$T/trace" "$3" 200; sleep 1; kill $pid; wait $pid 2>/dev/null; }
+M="$home/Files/Civ4/Beyond the Sword/Mods"; Z="$T/zips"; mkdir -p "$Z/Beyond the Sword/Mods" "$Z/Broken/Assets" "$Z/New World/Assets/XML" "$Z/none"
+cp -R "$M/The Road to War" "$Z/Beyond the Sword/Mods/My Mod"; echo nonsense >"$Z/Broken/Assets/CvGameCoreDLL.dll"; echo hello >"$Z/New World/Assets/XML/a.xml"; echo x >"$Z/none/readme.txt"
+(cd "$Z" && for z in 'Beyond the Sword' Broken 'New World' none; do zip -qr "$z.zip" "$z"; done)
+add civ4 "$Z/none.zip" 'mods\] problem'; check 'an archive without a mod is explained' 'grep -q "holds no mod" "$T/trace"'
+add civ4 "$setup" 'mods\] problem'; check 'a Windows installer is explained' 'grep -q "is a Windows installer" "$T/trace"'
+add colonization "$Z/New World.zip" 'mods\] added'; check 'a mod for Colonization goes to Colonization' '[ -f "$home/Files/Civ4Colonization/Mods/New World/Assets/XML/a.xml" ] && ! grep -q building "$T/trace"'
+SECONDS=0; add civ4 "$Z/Beyond the Sword.zip" 'launcher\] ready'; marks="$home/Games/Civilization IV Beyond the Sword.app/Contents/Resources/mods.txt"
+check "a mod with its own library goes to its game and is built in, in ${SECONDS}s" '[ -d "$M/My Mod/Assets" ] && grep -q "yes.My Mod$" "$marks"'
+add bts "$Z/Broken.zip" 'launcher\] ready'; check 'a broken mod is named and left out' 'grep -q "problem: The mod library of “Broken”" "$T/trace" && grep -q "no.Broken$" "$marks" && grep -q "yes.My Mod$" "$marks"'
+check 'nothing is left of the unpacking' '[ ! -e "$home/Unpacking" ]'
+: >"$T/trace"; run env CIV_NOASK=1 CIV_STATS=1 "$L" --play bts --mod 'My Mod'; until_in "$T/trace" 'launcher\] closed' 20; gone $pid 5; p=$(game_pid bts); log="$home/Saves/Civilization IV Beyond the Sword/game.log"; until_in "$log" '^\[frames\]' 60; sleep 5
+check 'the game starts with the mod' 'kill -0 $p && ps -o command= -p $p | grep -qF "mod=\\My Mod" && lsof -p $p | grep -qF "/Mods/My Mod/" && ! grep -q "^\[fatal\]" "$log"'
+"$T/window" $p quit; gone $p 8
 
 # Cancelling keeps the working games.
 before=$(stat -f %i "$home"/Games/*.app); : >"$T/trace"; run "$L" --build "$setup"; until_in "$T/trace" building 20; sleep 5; kill $pid; wait $pid 2>/dev/null; sleep 2
 check 'an interrupted build keeps the games' '[ "$(stat -f %i "$home"/Games/*.app)" = "$before" ] && [ -d "$M/My Mod" ] && ! pgrep -f "$T/home" >/dev/null'
+# The updater: an older copy of the launcher finds this version at a server of our own and puts it in its place. A wrong fingerprint changes nothing.
+old="$T/apps/Civ IV for Mac.app"; plist="$old/Contents/Info.plist"; version=$(plutil -extract CFBundleShortVersionString raw "$A/Contents/Info.plist"); mkdir "$T/apps" "$T/web"
+ditto "$A" "$old"; plutil -replace CFBundleShortVersionString -string 0.0.1 "$plist"; plutil -replace NSAppTransportSecurity -json '{"NSAllowsLocalNetworking":true}' "$plist"; codesign --force --sign - "$old" 2>/dev/null
+/usr/bin/python3 -I -u -m http.server 0 --bind 127.0.0.1 --directory "$T/web" >"$T/web.log" 2>&1 & web=$!; until_in "$T/web.log" 'port' 10; port=$(sed -n 's/.*port \([0-9]*\).*/\1/p' "$T/web.log" | head -1)
+cp "$T/d.dmg" "$T/web/Civ-IV-Mac.dmg"
+feed() { printf '{"tag_name":"v%s","html_url":"http://localhost:%s/","assets":[{"name":"Civ-IV-Mac.dmg","digest":"sha256:%s","browser_download_url":"http://localhost:%s/Civ-IV-Mac.dmg"}]}' "$version" $port "$1" $port >"$T/web/latest"; }
+update() { : >"$T/trace"; run env CIV_TEST_FEED="http://localhost:$port/latest" "$old/Contents/MacOS/CivIV" --update; until_in "$T/trace" 'updater\] \(installed\|problem\)' 40; gone $pid 3 || kill $pid; wait $pid 2>/dev/null; }
+feed 00; update; check 'a download with another fingerprint is refused' 'grep -q "fingerprint" "$T/trace" && [ "$(plutil -extract CFBundleShortVersionString raw "$plist")" = 0.0.1 ]'
+feed "$(shasum -a 256 "$T/d.dmg" | cut -c1-64)"; update; check 'the launcher updates itself' '[ "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$version" ] && codesign --verify --strict "$old" && [ "$(ls -A "$T/apps" | wc -l)" -eq 1 ]'
+kill $web
+# Its first start afterwards builds the games again, as they were made by an older version; mods stay in them. A second start has nothing to do.
+for g in "$home"/Games/*.app; do echo old >"$g/Contents/Resources/build.txt"; done
+: >"$T/trace"; SECONDS=0; run "$L" --updated; until_in "$T/trace" 'launcher\] ready' 300; sleep 1; kill $pid; wait $pid 2>/dev/null
+check "after an update the games are built again by themselves, in ${SECONDS}s, mods and all" 'for g in "$home"/Games/*.app; do cmp -s "$g/Contents/Resources/build.txt" "$R/build.txt" || exit 1; done; grep -q "yes.My Mod$" "$marks"'
+: >"$T/trace"; run "$L" --updated; sleep 4; kill $pid; wait $pid 2>/dev/null; check 'games that are up to date are left alone' '! grep -q building "$T/trace"'
 hdiutil detach -quiet "$T/volume" || hdiutil detach -quiet -force "$T/volume"
 echo "files kept in $T"; exit $fail

@@ -345,12 +345,22 @@ API(kernel32, VirtualAlloc, 4) {
     return r;
 }
 API(kernel32, VirtualFree, 3) { if (a[2] & 0x8000) vm_free(a[0]); return 1; }
-API(kernel32, VirtualProtect, 4) { if (a[3]) w32(a[3], 4); return 1; }
+// Code that came in the games' files was translated beforehand, so changing its bytes would do nothing. Mods that patch the game while it
+// runs are told no, as Windows can tell them, and leave the patch out; otherwise they would take it as done. Data can be changed.
+static bool translated(u32 at) { Module *m = module_at(at); return m && (at & ~0xfffu) < m->base + 0x1000 + r32(m->base + r32(m->base + 0x3c) + 24 + 4); }
+API(kernel32, VirtualProtect, 4) {
+    bool code = translated(a[0]);
+    if (code && a[2] & 0xcc) { static int n; if (n++ < 40) logf_("[patch] not made: %s, by %s", where(a[0]), where(r32(c->r[4]))); set_error(c, 5); return 0; }
+    if (a[3]) w32(a[3], code ? 0x20 : 4);
+    return 1;
+}
+API(kernel32, FlushInstructionCache, 3) { return 1; }
 API(kernel32, VirtualQuery, 3) {
     u32 p = a[1], v = a[0] & ~0xfffu; memset(P(p), 0, 28);
     Module *m = module_at(a[0]);
     w32(p, v); w32(p + 4, m ? m->base : v & 0xffff0000); w32(p + 8, 4); w32(p + 12, m ? m->base + m->size - v : 0x1000); w32(p + 16, 0x1000);
-    bool text = m && v < m->base + 0x1000 + r32(m->base + r32(m->base + 0x3c) + 24 + 4);
+    bool text = translated(a[0]);
+    if (text) w32(p + 12, m->base + 0x1000 + (r32(m->base + r32(m->base + 0x3c) + 24 + 4) + 0xfff & ~0xfffu) - v);
     w32(p + 20, text ? 0x20 : 4); w32(p + 24, m ? 0x1000000 : 0x20000); return 28;
 }
 API(kernel32, GetProcessHeap, 0) { return 0x7770000; }
@@ -397,7 +407,7 @@ API(kernel32, LoadLibraryA, 1) {
     u32 h = kernel32_GetModuleHandleA(c, a);
     char p[1100]; const char *base = strrchr(S(a[0]), '\\');
     if (!h && base && !strcasecmp(base + 1, "CvGameCoreDLL.dll") && !access(host_path(S(a[0]), p, sizeof p), R_OK))
-        mac_message("This mod has to be built first", "It brings its own program library. Put the mod into the game’s Mods folder, then choose Build Again with Added Mods in the launcher’s “…” menu.", 0);
+        mac_message("This mod has to be built first", "It brings its own program library. Open Mods in the launcher, add the mod there or press Build Now next to it, then start the game with it.", 0);
     if (!h) { logf_("[module] LoadLibrary: no %s", S(a[0])); set_error(c, 126); }
     return h;
 }
@@ -710,3 +720,31 @@ static u32 ini_get(const char *sec, const char *key, const char *def, char *out,
 }
 API(kernel32, GetPrivateProfileStringA, 6) { if (!a[0] || !a[1]) { if (a[4]) M[a[3]] = 0; return 0; } return ini_get(S(a[0]), S(a[1]), S(a[2]), S(a[3]), a[4], HA(a[5])); }
 API(kernel32, GetPrivateProfileIntA, 4) { char t[64], d[16]; snprintf(d, 16, "%d", a[2]); ini_get(S(a[0]), S(a[1]), d, t, 64, HA(a[3])); return atoi(t); }
+// A new value goes in place of the old one, or at the end of its section. No key: the whole section goes; no value: the key does.
+API(kernel32, WritePrivateProfileStringA, 4) {
+    if (!a[0]) return 0;                                  // only empties Windows' cache
+    const char *sec = S(a[0]), *key = S(a[1]), *val = S(a[2]); size_t ns = strlen(sec), nk = key ? strlen(key) : 0, n = 0; char *text = NULL;
+    char path[2048], tmp[2060]; snprintf(path, sizeof path, "%s", HA(a[3])); snprintf(tmp, sizeof tmp, "%s.new", path);
+    FILE *f = fopen(path, "rb"); if (f) { fseek(f, 0, SEEK_END); n = ftell(f); rewind(f); } else if (errno != ENOENT) { set_error(c, 5); return 0; }
+    text = malloc(n + 1); if (f) { n = fread(text, 1, n, f); fclose(f); } text[n] = 0;
+    if (!(f = fopen(tmp, "wb"))) { free(text); set_error(c, 5); return 0; }
+    bool in = false, done = !key || !val;       // hold: empty lines, which a new value goes in front of
+    char *hold = malloc(n + 1); size_t held = 0;
+    for (char *l = text; *l;) {
+        size_t k = strcspn(l, "\n"); if (l[k]) k++;
+        char *s = l + strspn(l, " \t"); bool drop = false;
+        if (*s == '[') {
+            if (in && !done) { fprintf(f, "%s=%s\r\n", key, val); done = true; }
+            char *e = memchr(s, ']', l + k - s); in = e && (size_t)(e - s - 1) == ns && !strncasecmp(s + 1, sec, ns);
+            drop = in && !key;
+        } else if (in && !key) drop = true;
+        else if (in && !strncasecmp(s, key, nk) && s[nk + strspn(s + nk, " \t")] == '=') { drop = true; if (!done) { fwrite(hold, 1, held, f); held = 0; fprintf(f, "%s=%s\r\n", key, val); done = true; } }
+        if (!drop && (*s == '\r' || *s == '\n')) { memcpy(hold + held, l, k); held += k; }
+        else if (!drop) { fwrite(hold, 1, held, f); held = 0; fwrite(l, 1, k, f); if (l[k - 1] != '\n') fputs("\r\n", f); }
+        l += k;
+    }
+    if (!done) { if (!in) { fwrite(hold, 1, held, f); held = 0; fprintf(f, "[%s]\r\n", sec); } fprintf(f, "%s=%s\r\n", key, val); }
+    fwrite(hold, 1, held, f); free(hold); free(text);
+    bool bad = ferror(f); if (fclose(f) || bad || rename(tmp, path)) { unlink(tmp); set_error(c, 5); return 0; }
+    return 1;
+}

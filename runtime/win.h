@@ -55,6 +55,7 @@ void user_active(bool on);
 bool mac_window(int w, int h, const char *title, bool fullscreen);
 void mac_title(const char *t);
 void mac_show(bool on);
+void mac_loading(const char *text);                         // the splash says this
 void mac_cursor(const u8 *rgba, int w, int h, int hx, int hy);   // NULL: hidden
 void mac_warp(int x, int y);
 void mac_screen(int *w, int *h);
