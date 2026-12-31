@@ -74,12 +74,24 @@ import SwiftUI
         }
     }
 
+    // A download task, not URLSession.bytes: byte by byte, GitHub's file took a minute and a half instead of half a second.
     private func download(_ from: URL, to target: URL) async throws {
-        let (bytes, answer) = try await URLSession.shared.bytes(from: from)
-        guard (answer as? HTTPURLResponse)?.statusCode == 200 else { throw Failure("GitHub didn’t send the file.") }
-        var data = Data(); let whole = max(answer.expectedContentLength, 1); guard whole < 200 << 20 else { throw Failure("The file is far too large.") }
-        for try await byte in bytes { data.append(byte); if data.count & 0xffff == 0 { progress = min(Double(data.count) / Double(whole), 1); if data.count > 200 << 20 { throw Failure("The file is far too large.") } } }
-        try data.write(to: target); progress = 1
+        var watch: NSKeyValueObservation?; defer { watch?.invalidate() }
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            let task = URLSession.shared.downloadTask(with: from) { file, answer, error in
+                done.resume(with: Result {
+                    if let error { throw error }
+                    guard let file, (answer as? HTTPURLResponse)?.statusCode == 200 else { throw Failure("GitHub didn’t send the file.") }
+                    try FileManager.default.moveItem(at: file, to: target)          // it is gone once this returns
+                })
+            }
+            watch = task.progress.observe(\.fractionCompleted) { [weak self, weak task] now, _ in
+                if let task, max(task.countOfBytesReceived, task.countOfBytesExpectedToReceive) > 200 << 20 { task.cancel() }      // far too large
+                let part = min(max(now.fractionCompleted, 0), 1); Task { @MainActor in if let self, let shown = self.progress, part > shown { self.progress = part } }
+            }
+            task.resume()
+        }
+        progress = 1
     }
 
     nonisolated private static func unpack(_ image: URL, _ release: Release, _ work: URL, to new: URL) throws {
