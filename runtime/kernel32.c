@@ -48,8 +48,10 @@ char *host_path(const char *p, char *out, size_t n) {
     return out;
 }
 static __thread char pb[4][1200]; static __thread int pk;
-static char *HA(u32 p) { char t[1024]; char *o = pb[pk++ & 3]; return host_path(utf8_a(S(p), t, sizeof t), o, 1200); }
-static char *HW(u32 p) { char t[1024]; char *o = pb[pk++ & 3]; return host_path(utf8_w(P(p), t, sizeof t), o, 1200); }
+// An empty name names nothing, not the current folder: the games ask for "" and go on looking for a scenario when it isn't there.
+static char *host_name(const char *p) { char *o = pb[pk++ & 3]; if (!*p) { *o = 0; return o; } return host_path(p, o, 1200); }
+static char *HA(u32 p) { char t[1024]; return host_name(utf8_a(S(p), t, sizeof t)); }
+static char *HW(u32 p) { char t[1024]; return host_name(utf8_w(P(p), t, sizeof t)); }
 static u32 fail(Ctx *c, u32 r) {
     int e = errno;
     set_error(c, e == ENOENT ? 2 : e == ENOTDIR ? 3 : e == EACCES || e == EPERM || e == EISDIR ? 5 : e == EEXIST ? 183 : e == ENOSPC ? 112 : e == ENOTEMPTY ? 145 : 31);
@@ -724,7 +726,7 @@ API(kernel32, GetPrivateProfileIntA, 4) { char t[64], d[16]; snprintf(d, 16, "%d
 API(kernel32, WritePrivateProfileStringA, 4) {
     if (!a[0]) return 0;                                  // only empties Windows' cache
     const char *sec = S(a[0]), *key = S(a[1]), *val = S(a[2]); size_t ns = strlen(sec), nk = key ? strlen(key) : 0, n = 0; char *text = NULL;
-    char path[2048], tmp[2060]; snprintf(path, sizeof path, "%s", HA(a[3])); snprintf(tmp, sizeof tmp, "%s.new", path);
+    char path[2048], tmp[2060]; snprintf(path, sizeof path, "%s", HA(a[3])); if (!*path) { set_error(c, 3); return 0; } snprintf(tmp, sizeof tmp, "%s.new", path);
     FILE *f = fopen(path, "rb"); if (f) { fseek(f, 0, SEEK_END); n = ftell(f); rewind(f); } else if (errno != ENOENT) { set_error(c, 5); return 0; }
     text = malloc(n + 1); if (f) { n = fread(text, 1, n, f); fclose(f); } text[n] = 0;
     if (!(f = fopen(tmp, "wb"))) { free(text); set_error(c, 5); return 0; }

@@ -48,6 +48,13 @@ kill -SEGV $b; until_in "$log" 'launcher\] problem' 20
 check 'a crash reopens the launcher' 'pgrep -f "$A/Contents/MacOS/.*--crashed" >/dev/null && [ -s "${log%/*}/last-crash.log" ]'
 kill $(pgrep -f "$A/Contents/MacOS/.*--crashed")
 
+# A scenario that is a mod, from the game's own menu: the game finds it and starts itself again with it.
+printf '%s\n' 'wait 14000' 'key 27' 'wait 1500' 'key 27' 'wait 1500' 'key 27' 'wait 5000' 'key 27' 'wait 3000' 'click 640 398' 'wait 1500' 'click 640 490' 'wait 3000' 'click 259 263' 'wait 1000' 'click 1212 778' >"$T/drive"
+run env CIV_WINDOW=1 CIV_SIZE=1280x800 CIV_DRIVE="$T/drive" "$home/Games/Civilization IV Beyond the Sword.app/Contents/MacOS/bts"   # not through the launcher, which has its own window size
+for ((i = 0; i < 240; i++)); do pgrep -f "$home/Games/.*/MacOS/bts.*Charlemagne" >/dev/null && break; sleep .25; done; sleep 8
+check "a scenario starts from the game's menu" '[ -n "$(pgrep -f "$home/Games/.*/MacOS/bts.*Charlemagne")" ] && ! grep -q "^\[fatal\]" "$log"'
+kill $(game_pid bts); sleep 1
+
 # Mods, through the launcher: a zip that names its game, one for Colonization (which has no Mods folder of its own), and one whose library is broken.
 add() { : >"$T/trace"; run "$L" -game "$1" --add "$2"; until_in "$T/trace" "$3" 200; sleep 1; kill $pid; wait $pid 2>/dev/null; }
 M="$home/Files/Civ4/Beyond the Sword/Mods"; Z="$T/zips"; mkdir -p "$Z/Beyond the Sword/Mods" "$Z/Broken/Assets" "$Z/New World/Assets/XML" "$Z/none"
