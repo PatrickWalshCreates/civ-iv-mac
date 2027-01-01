@@ -112,8 +112,9 @@ struct LauncherView: View {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.gold).accessibilityHidden(true)
                 Text(problem).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 Spacer(minLength: 0)
+                if library.problem != nil, let suspect = library.suspect, mods.addons[suspect.id]?.on == true { Button("Turn Add-on Off") { mods.turn(false, for: suspect); library.problem = nil; library.suspect = nil } }
                 if library.problem != nil { Button("Show Logs", action: library.showLogs) }
-                Button("Dismiss", systemImage: "xmark") { library.problem = nil; mods.problem = nil; updater.problem = nil }.labelStyle(.iconOnly)
+                Button("Dismiss", systemImage: "xmark") { library.problem = nil; library.suspect = nil; mods.problem = nil; updater.problem = nil }.labelStyle(.iconOnly)
             }
             .padding(12).background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.black.opacity(0.9)))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.gold.opacity(0.7)))
@@ -167,8 +168,8 @@ struct GameControls: View {
     }
 
     private func play() {
-        let mod = mods.choice(title.id)
-        if mod?.state == .build || mod?.state == .never { view.mods = true } else { library.play(title, settings, mod: mod?.name) }
+        let mod = mods.choice(title.id), addon = mods.addons[title.id]
+        if addon?.state == .build && addon?.on == true || mod?.state == .build || mod?.state == .never { view.mods = true } else { library.play(title, settings, mod: mod?.name) }
     }
     private func again() { if library.canRebuild { library.build(from: nil) } else { choose() } }
     private func choose() {
@@ -311,6 +312,7 @@ struct Controls: View {
     if let installer = after("--build") { library.build(from: installer == "-" ? nil : URL(fileURLWithPath: installer)) }
     if let id = after("--play"), let title = Title.all.first(where: { $0.id == id }) { library.play(title, settings, mod: after("--mod")) }
     if let mod = after("--add"), let title = Title.all.first(where: { $0.id == settings.game }) { view.mods = true; mods.add([URL(fileURLWithPath: mod)], to: title) }      // for test.sh
+    if arguments.contains("--remove-addon"), let title = Title.all.first(where: { $0.id == settings.game }) { mods.removeAddon(from: title) }      // for test.sh
     if arguments.contains("--updated"), library.outdated, library.canRebuild { library.build(from: nil) }         // the new launcher's first start
     if arguments.contains("--update") { Task { for _ in 0..<80 where updater.found == nil { try? await Task.sleep(for: .milliseconds(250)) }; updater.install() } }     // for test.sh
     updater.check()

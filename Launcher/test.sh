@@ -59,17 +59,30 @@ kill $(game_pid bts); sleep 1
 add() { : >"$T/trace"; run "$L" -game "$1" --add "$2"; until_in "$T/trace" "$3" 200; sleep 1; kill $pid; wait $pid 2>/dev/null; }
 M="$home/Files/Civ4/Beyond the Sword/Mods"; Z="$T/zips"; mkdir -p "$Z/Beyond the Sword/Mods" "$Z/Broken/Assets" "$Z/New World/Assets/XML" "$Z/none"
 cp -R "$M/The Road to War" "$Z/Beyond the Sword/Mods/My Mod"; echo nonsense >"$Z/Broken/Assets/CvGameCoreDLL.dll"; echo hello >"$Z/New World/Assets/XML/a.xml"; echo x >"$Z/none/readme.txt"
-(cd "$Z" && for z in 'Beyond the Sword' Broken 'New World' none; do zip -qr "$z.zip" "$z"; done)
+# With the first goes a graphics add-on, made for this, that also brings a program and a file in place of the game's; with the broken mod goes a broken add-on for Warlords.
+B="$home/Files/Civ4/Beyond the Sword"; own=CvGameCoreDLL/CvCityAI.h; addon="$home/Games/Civilization IV Beyond the Sword.app/Contents/Resources/addon.txt"; cp "$B/$own" "$T/own"; exe=$(shasum "$B/Civ4BeyondSword.exe")
+mkdir -p "$Z/Beyond the Sword/Look/Assets" "$Z/Beyond the Sword/$(dirname "$own")" "$Z/Broken things/Warlords" "$Z/wide"; echo look >"$Z/Beyond the Sword/Look/Assets/a.txt"; echo other >"$Z/Beyond the Sword/$own"; echo no >"$Z/Beyond the Sword/Civ4BeyondSword.exe"
+maker() { /usr/bin/python3 -I tests/addon.py "$@"; }; maker "$Z/Beyond the Sword/d3d9.dll"; maker "$Z/Broken things/Warlords/d3d9.dll" junk; maker "$Z/wide/d3d9.dll" 64; mv "$Z/Broken" "$Z/Broken things/"
+(cd "$Z" && for z in 'Beyond the Sword' 'Broken things' 'New World' none wide; do zip -qr "$z.zip" "$z"; done)
 add civ4 "$Z/none.zip" 'mods\] problem'; check 'an archive without a mod is explained' 'grep -q "holds no mod" "$T/trace"'
+add civ4 "$Z/wide.zip" 'mods\] problem'; check 'an add-on for 64-bit programs is refused' 'grep -q "holds no d3d9.dll for 32-bit" "$T/trace" && [ ! -e "$home/Files/Civ4/d3d9.dll" ]'
 add civ4 "$setup" 'mods\] problem'; check 'a Windows installer is explained' 'grep -q "is a Windows installer" "$T/trace"'
 add colonization "$Z/New World.zip" 'mods\] added'; check 'a mod for Colonization goes to Colonization' '[ -f "$home/Files/Civ4Colonization/Mods/New World/Assets/XML/a.xml" ] && ! grep -q building "$T/trace"'
 SECONDS=0; add civ4 "$Z/Beyond the Sword.zip" 'launcher\] ready'; marks="$home/Games/Civilization IV Beyond the Sword.app/Contents/Resources/mods.txt"
 check "a mod with its own library goes to its game and is built in, in ${SECONDS}s" '[ -d "$M/My Mod/Assets" ] && grep -q "yes.My Mod$" "$marks"'
-add bts "$Z/Broken.zip" 'launcher\] ready'; check 'a broken mod is named and left out' 'grep -q "problem: The mod library of “Broken”" "$T/trace" && grep -q "no.Broken$" "$marks" && grep -q "yes.My Mod$" "$marks"'
+check 'a graphics add-on is built in with it, and its program is left out' 'grep -q "yes$" "$addon" && [ -f "$B/Look/Assets/a.txt" ] && [ ! -e "$M/Look" ] && [ "$(shasum "$B/Civ4BeyondSword.exe")" = "$exe" ] && grep -q "problem: .*Left out.*Civ4BeyondSword.exe" "$T/trace"'
+add bts "$Z/Broken things.zip" 'launcher\] ready'; check 'a broken mod is named and left out' 'grep -q "problem: The mod library of “Broken”" "$T/trace" && grep -q "no.Broken$" "$marks" && grep -q "yes.My Mod$" "$marks"'
+check 'a broken add-on is left out' 'grep -q "problem: .*The graphics add-on for Civilization IV Warlords can’t be translated" "$T/trace" && grep -q "no$" "$home/Games/Civilization IV Warlords.app/Contents/Resources/addon.txt" && grep -q "yes$" "$addon"'
 check 'nothing is left of the unpacking' '[ ! -e "$home/Unpacking" ]'
 : >"$T/trace"; run env CIV_NOASK=1 CIV_STATS=1 "$L" --play bts --mod 'My Mod'; until_in "$T/trace" 'launcher\] closed' 20; gone $pid 5; p=$(game_pid bts); log="$home/Saves/Civilization IV Beyond the Sword/game.log"; until_in "$log" '^\[frames\]' 60; sleep 5
 check 'the game starts with the mod' 'kill -0 $p && ps -o command= -p $p | grep -qF "mod=\\My Mod" && lsof -p $p | grep -qF "/Mods/My Mod/" && ! grep -q "^\[fatal\]" "$log"'
-"$T/window" $p quit; gone $p 8
+check 'the add-on is on' 'grep -q "\[addon\] on" "$log"'
+# A crash with the add-on on says so. Turned off, or changed since the build, it stays out and the game runs.
+kill -SEGV $p; until_in "$log" 'launcher\] problem' 20; check 'a crash with an add-on suggests to try without' 'grep -q "problem: .*graphics add-on was on" "$log"'; kill $(pgrep -f "$A/Contents/MacOS/.*--crashed")
+plain() { run env CIV_WINDOW=1 CIV_STATS=1 "$home/Games/$2.app/Contents/MacOS/$1"; sleep 1; log="$home/Saves/$2/game.log"; until_in "$log" '^\[frames\]' 40; grep -q "$3" "$log" && ! grep -q "^\[fatal\]" "$log" && kill -0 $pid; ok=$?; kill $pid; wait $pid 2>/dev/null; return $ok; }
+touch "$B/.addon/off"; check 'turned off, it stays out' 'plain bts "Civilization IV Beyond the Sword" "\[addon\] off"'; rm "$B/.addon/off"
+cp "$B/d3d9.dll" "$T/d3d9.dll"; echo more >>"$B/d3d9.dll"; check 'a changed add-on stays out until the next build' 'plain bts "Civilization IV Beyond the Sword" "\[addon\] the file has changed"'; cp "$T/d3d9.dll" "$B/d3d9.dll"
+check 'Warlords runs without the broken one' 'plain warlords "Civilization IV Warlords" "^\[frames\]"'
 
 # Cancelling keeps the working games.
 before=$(stat -f %i "$home"/Games/*.app); : >"$T/trace"; run "$L" --build "$setup"; until_in "$T/trace" building 20; sleep 5; kill $pid; wait $pid 2>/dev/null; sleep 2
@@ -87,7 +100,13 @@ kill $web
 # Its first start afterwards builds the games again, as they were made by an older version; mods stay in them. A second start has nothing to do.
 for g in "$home"/Games/*.app; do echo old >"$g/Contents/Resources/build.txt"; done
 : >"$T/trace"; SECONDS=0; run "$L" --updated; until_in "$T/trace" 'launcher\] ready' 300; sleep 1; kill $pid; wait $pid 2>/dev/null
-check "after an update the games are built again by themselves, in ${SECONDS}s, mods and all" 'for g in "$home"/Games/*.app; do cmp -s "$g/Contents/Resources/build.txt" "$R/build.txt" || exit 1; done; grep -q "yes.My Mod$" "$marks"'
+check "after an update the games are built again by themselves, in ${SECONDS}s, mods and all" 'for g in "$home"/Games/*.app; do cmp -s "$g/Contents/Resources/build.txt" "$R/build.txt" || exit 1; done; grep -q "yes.My Mod$" "$marks" && grep -q "yes$" "$addon"'
 : >"$T/trace"; run "$L" --updated; sleep 4; kill $pid; wait $pid 2>/dev/null; check 'games that are up to date are left alone' '! grep -q building "$T/trace"'
+# Unpacking the installer again keeps the add-on; taking it out brings back what it replaced.
+mkdir -p "$T/new/Civ4/Beyond the Sword/CvGameCoreDLL" "$T/old"; cp "$T/own" "$T/new/Civ4/Beyond the Sword/$own"; (cd "$B" && mkdir -p "$T/old/Civ4/Beyond the Sword/CvGameCoreDLL" && cp -R .addon d3d9.dll Look "$T/old/Civ4/Beyond the Sword/" && cp "$own" "$T/old/Civ4/Beyond the Sword/$own")
+/usr/bin/python3 -B -c 'import sys; sys.path.insert(0, "Launcher"); import build_game as b; from pathlib import Path; b.keep_additions(Path(sys.argv[1]), Path(sys.argv[2]))' "$T/old" "$T/new"; N="$T/new/Civ4/Beyond the Sword"
+check 'a new unpacking keeps the add-on' '[ -f "$N/d3d9.dll" ] && [ -f "$N/Look/Assets/a.txt" ] && grep -q other "$N/$own" && cmp -s "$N/.addon/originals/$own" "$T/own" && cmp -s "$N/.addon/files.txt" "$B/.addon/files.txt"'
+: >"$T/trace"; run "$L" -game bts --remove-addon; until_in "$T/trace" 'mods\] \(add-on removed\|problem\)' 20; kill $pid; wait $pid 2>/dev/null
+check 'an add-on can be taken out again' '[ ! -e "$B/d3d9.dll" ] && [ ! -e "$B/Look" ] && [ ! -e "$B/.addon" ] && cmp -s "$B/$own" "$T/own"'
 hdiutil detach -quiet "$T/volume" || hdiutil detach -quiet -force "$T/volume"
 echo "files kept in $T"; exit $fail

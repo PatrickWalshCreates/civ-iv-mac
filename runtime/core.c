@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <CommonCrypto/CommonDigest.h>
 #include "win.h"
 #include <ctype.h>
 #include <pthread.h>
@@ -333,7 +334,7 @@ Ctx *ctx_new(u32 stack) {
     u32 s = vm_alloc(0, stack), tib = galloc(0x1000);
     if (!s) fatal("no memory for a thread");
     if (!peb) peb = galloc(0x1000);
-    c->M = M; c->T = (u64)T; c->fcw = 0x37f;
+    c->M = M; c->T = (u64)T; c->fcw = 0x37f; c->mxcsr = 0x1f80;
     c->fp = c->fpstack + 2048;
     c->fs = tib;
     c->tid = next_tid; next_tid += 4;
@@ -420,6 +421,13 @@ static bool same_file(const char *file, const char *name) {       // a mod's own
     host_path(name, want, sizeof want); snprintf(have, sizeof have, "%s/%s", game_dir, file);
     return !stat(want, &a) && !stat(have, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev;
 }
+// A graphics add-on is used if it is on, and the file is still the one that was translated.
+static bool addon_usable(const char *path, const u8 *f, size_t n) {
+    extern const char addon_hash[]; char off[2048]; snprintf(off, sizeof off - 12, "%s", path); char *s = strrchr(off, '/'); if (s) strcpy(s, "/.addon/off");
+    if (!access(off, F_OK)) { logf_("[addon] off"); return false; }
+    u8 h[32]; char t[65]; CC_SHA256(f, (CC_LONG)n, h); for (int k = 0; k < 32; k++) snprintf(t + 2 * k, 3, "%02x", h[k]);
+    bool same = !strcmp(t, addon_hash); logf_(same ? "[addon] on" : "[addon] the file has changed: build the game again to use it"); return same;
+}
 Module *module_load(const char *name) {
     char low[128];
     const char *s = strrchr(name, '\\'); s = s ? s + 1 : name;
@@ -430,10 +438,12 @@ Module *module_load(const char *name) {
     for (; m->name; m++) if (!strcmp(m->name, low)) { if (m->state) return m; if (!strcmp(low, "cvgamecoredll.dll") && !same_file(m->file, name)) continue; break; }
     if (!m->name) return NULL;
     if (m->state) return m;
+    static bool addon_out; if (addon_out && !strcmp(low, "d3d9.dll")) return NULL;
     char path[2048]; size_t n;
     snprintf(path, sizeof path, "%s/%s", game_dir, m->file);
     u8 *f = slurp(path, &n);
     if (!f) { logf_("[module] cannot read %s", path); return NULL; }
+    if (!strcmp(low, "d3d9.dll") && !addon_usable(path, f, n)) { free(f); addon_out = true; return NULL; }
     u32 pe = *(u32 *)(f + 0x3c), ns = *(u16 *)(f + pe + 6), o = pe + 24, sec = o + *(u16 *)(f + pe + 20), orig = *(u32 *)(f + o + 28);
     m->base = m->want ? m->want : orig;
     m->size = *(u32 *)(f + o + 56);

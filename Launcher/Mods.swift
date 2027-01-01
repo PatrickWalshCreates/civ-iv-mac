@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The Mods page. Each game has its own Mods folder, as on Windows, and plays one mod at a time: the choice is kept for each game and
 // goes to it as mod=\Name. A mod with its own game library (Assets/CvGameCoreDLL.dll) must be built in first; build_game.py writes down
-// which ones are, in the game's mods.txt.
+// which ones are, in the game's mods.txt. Below the mods is the game's graphics add-on, if it has one (Addon.swift).
 import AppKit
 import CryptoKit
 import SwiftUI
@@ -83,12 +83,13 @@ enum ModFiles {
 @MainActor final class Mods: ObservableObject {
     @Published private(set) var all: [String: [Mod]] = [:]                 // by game
     @Published private(set) var chosen: [String: String] = [:]
+    @Published private(set) var addons: [String: Addon] = [:]
     @Published private(set) var working: String?
     @Published var problem: String? { didSet { if let problem { trace("problem: \(problem)") } } }
     /// Builds the games again, with the libraries of the mods that are there now.
     var rebuild: () -> Void = {}
     /// For a mod that is there already: true replaces it, false adds to it, nil leaves it.
-    var ask: (String) -> Bool? = Mods.askPlayer
+    var ask: (String, Bool) -> Bool? = Mods.askPlayer
     private let staging = Library.support.appendingPathComponent("Unpacking"), disk = FileManager.default
     private var turn = 0
 
@@ -99,9 +100,9 @@ enum ModFiles {
     func refresh() {
         turn += 1; let now = turn
         Task {
-            let found = await Task.detached { Dictionary(uniqueKeysWithValues: Title.all.map { ($0.id, ModFiles.scan($0)) }) }.value
+            let (found, extra) = await Task.detached { (Dictionary(uniqueKeysWithValues: Title.all.map { ($0.id, ModFiles.scan($0)) }), Title.all.reduce(into: [String: Addon]()) { $0[$1.id] = AddonFiles.scan($1) }) }.value
             guard now == turn else { return }
-            all = found
+            all = found; addons = extra
         }
     }
 
@@ -119,6 +120,28 @@ enum ModFiles {
         refresh()
     }
 
+    func turn(_ on: Bool, for title: Title) {
+        do { try AddonFiles.turn(on, title); addons[title.id]?.on = on } catch { problem = error.localizedDescription }
+        refresh()
+    }
+    func removeAddon(from title: Title) {
+        do { try AddonFiles.remove(from: title.home, through: staging); trace("add-on removed from \(title.id)") } catch { problem = error.localizedDescription }
+        try? disk.removeItem(at: staging); refresh()
+    }
+    /// Nil: the player left the one that is there. Otherwise what stayed out of it.
+    private func install(_ from: URL, as name: String, in title: Title) async throws -> [String]? {
+        let home = title.home, staging = staging
+        guard disk.fileExists(atPath: home.path) else { throw ModFiles.Failure("Build the games first, then add mods.") }
+        var label = name
+        if let old = AddonFiles.scan(title) {
+            guard let replace = ask(old.name, true) else { return nil }
+            if replace { try await Task.detached { try AddonFiles.remove(from: home, through: staging) }.value } else { label = old.name }
+        }
+        let skipped = try await Task.detached { [label] in try AddonFiles.install(from, as: label, to: home) }.value
+        try AddonFiles.turn(true, title); trace("added add-on \(label) to \(title.id)")
+        return skipped
+    }
+
     func add(_ files: [URL], to title: Title) {
         guard working == nil, !files.isEmpty else { return }
         problem = nil; working = "Adding…"
@@ -129,24 +152,36 @@ enum ModFiles {
                 let folder = staging.appendingPathComponent(UUID().uuidString)
                 defer { try? disk.removeItem(at: folder) }
                 do {
-                    let found = try await Task.detached { () -> [(URL, String?)] in
+                    let (found, addon, addonGame, wide) = try await Task.detached { () -> ([(URL, String?)], URL?, String?, Bool) in
                         try ModFiles.unpack(file, to: folder)
-                        return ModFiles.mods(in: folder).map { ($0, ModFiles.game(of: $0, in: folder)) }
+                        let places = AddonFiles.folders(in: folder), addon = places.first { ModFiles.child($0, AddonFiles.file).map(AddonFiles.machine) == 0x14c }
+                        // an add-on's own folders may hold Assets too: of what lies with it, only its Mods folder has mods
+                        let mods = ModFiles.mods(in: folder).filter { mod in addon.map { !mod.path.hasPrefix($0.path + "/") || mod.path.lowercased().hasPrefix($0.path.lowercased() + "/mods/") } ?? true }
+                        return (mods.map { ($0, ModFiles.game(of: $0, in: folder)) }, addon, addon.flatMap { ModFiles.game(of: $0.appendingPathComponent("x"), in: folder) }, addon == nil && !places.isEmpty)
                     }.value
-                    if found.isEmpty { throw ModFiles.Failure("“\(file.lastPathComponent)” holds no mod: there is no folder with an Assets folder in it.") }
+                    if found.isEmpty, wide { throw ModFiles.Failure("“\(file.lastPathComponent)” holds no d3d9.dll for 32-bit games, which these are.") }
+                    if found.isEmpty, addon == nil { throw ModFiles.Failure("“\(file.lastPathComponent)” holds no mod: there is no folder with an Assets folder in it, and no graphics add-on (d3d9.dll).") }
                     for (from, game) in found {
                         let target = Title.all.first { $0.id == game } ?? title
                         let name = from.path == folder.path ? ModFiles.title(file) : from.lastPathComponent     // mods look for their own files under this name
                         let old = ModFiles.child(target.mods, name.lowercased()), place = old ?? target.mods.appendingPathComponent(name)
                         try disk.createDirectory(at: target.mods, withIntermediateDirectories: true)
                         if let old {
-                            guard let replace = ask(name) else { continue }
+                            guard let replace = ask(name, false) else { continue }
                             if replace { try disk.trashItem(at: old, resultingItemURL: nil); try disk.moveItem(at: from, to: place) }
                             else { try await Task.detached { try ModFiles.merge(from, into: place) }.value }
                         } else { try disk.moveItem(at: from, to: place) }
                         if ModFiles.library(of: place) != nil { build = true }
                         if target != title { notes.append("“\(name)” is for \(target.short), so it went there.") }
                         added = (place.lastPathComponent, target.id); trace("added \(name) to \(target.id)")
+                    }
+                    if let addon {                                       // after the mods, which may lie in its folder
+                        let target = Title.all.first { $0.id == addonGame } ?? title, name = ModFiles.title(file)
+                        if let skipped = try await install(addon, as: name, in: target) {
+                            build = true
+                            if target != title { notes.append("“\(name)” is for \(target.short), so it went there.") }
+                            if !skipped.isEmpty { notes.append("Left out of “\(name)”, as it would replace parts of the game itself: \(skipped.prefix(4).joined(separator: ", "))\(skipped.count > 4 ? " and \(skipped.count - 4) more" : "").") }
+                        }
                     }
                 } catch { problem = error.localizedDescription }
             }
@@ -157,9 +192,9 @@ enum ModFiles {
             if build { rebuild() }
         }
     }
-    private static func askPlayer(_ name: String) -> Bool? {
+    private static func askPlayer(_ name: String, _ addon: Bool) -> Bool? {
         let box = NSAlert(); box.messageText = "“\(name)” is already there."
-        box.informativeText = "Replace it if this is a complete new version; the old one goes to the Trash. Add to it if this is a patch or an add-on for the mod."
+        box.informativeText = addon ? "A game can have one graphics add-on. Replace it if this is a new version or another one; the old one goes to the Trash, with its settings. Add to it if this is a patch for it." : "Replace it if this is a complete new version; the old one goes to the Trash. Add to it if this is a patch or an add-on for the mod."
         for text in ["Replace", "Add to It", "Cancel"] { box.addButton(withTitle: text) }
         switch box.runModal() { case .alertFirstButtonReturn: return true; case .alertSecondButtonReturn: return false; default: return nil }
     }
@@ -168,7 +203,7 @@ enum ModFiles {
     func pretend() {
         turn += 1
         all = ["bts": [Mod(name: "Realism Invictus", own: false, library: true), Mod(name: "Caveman2Cosmos", own: false, library: true, state: .build), Mod(name: "Old Library Mod", own: false, library: true, state: .never), Mod(name: "Better Maps", own: false)] + ModFiles.own["bts"]!.sorted().map { Mod(name: $0, own: true) }, "civ4": ModFiles.own["civ4"]!.sorted().map { Mod(name: $0, own: true) }]
-        chosen = ["bts": "Realism Invictus"]
+        chosen = ["bts": "Realism Invictus"]; addons = ["bts": Addon(name: "GraphicsUpgrade-1.0.6")]
     }
 }
 
@@ -196,6 +231,8 @@ struct ModsPage: View {
                     heading("Added by you")
                     if added.isEmpty { Text("Drop a mod here: a zip, 7z or rar as downloaded, or its folder.").foregroundStyle(.white.opacity(0.7)).padding(.vertical, 8).padding(.horizontal, 12) }
                     ForEach(added) { row($0) }
+                    heading("Graphics add-on")
+                    if let addon = mods.addons[title.id] { row(addon) } else { Text("Some downloads improve the graphics and work with every mod. They have a d3d9.dll in them, and go here the same way.").foregroundStyle(.white.opacity(0.7)).padding(.vertical, 8).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true) }
                     if !own.isEmpty { heading("Came with the game"); ForEach(own) { row($0) } }
                 }.padding(10)
             }.background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.black.opacity(0.35)))
@@ -204,6 +241,22 @@ struct ModsPage: View {
         }.padding(.horizontal, 28).padding(.vertical, 20).disabled(library.busy)
     }
     private func heading(_ text: String) -> some View { Text(text).font(.headline).foregroundStyle(Palette.gold).padding(.top, 10).padding(.leading, 4) }
+    private func row(_ addon: Addon) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(addon.name).font(.system(size: 14, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                if addon.state == .build { Text("Has to be built into the game first").font(.caption).foregroundStyle(Palette.gold) }
+                if addon.state == .never { Text("Can’t be translated, so the game starts without it").font(.caption).foregroundStyle(Palette.gold) }
+            }
+            Spacer(minLength: 0)
+            if addon.state == .build { Button("Build Now") { mods.rebuild() } }
+            Toggle("Use \(addon.name)", isOn: Binding(get: { addon.on && addon.state != .never }, set: { mods.turn($0, for: title) })).labelsHidden().toggleStyle(.switch).tint(Palette.gold).disabled(addon.state == .never)
+            Menu {
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([title.home.appendingPathComponent(AddonFiles.file)]) }
+                Button("Move to Trash") { mods.removeAddon(from: title) }
+            } label: { Image(systemName: "ellipsis").accessibilityLabel("More for \(addon.name)") }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        }.padding(.horizontal, 12).padding(.vertical, 7).background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(.white.opacity(0.045)))
+    }
     private func row(_ mod: Mod?) -> some View {
         let on = mods.choice(title.id) == mod, usable = mod?.state != .never
         return HStack(spacing: 10) {

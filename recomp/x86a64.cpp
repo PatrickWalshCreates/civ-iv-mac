@@ -13,6 +13,7 @@
 //     differ (longjmp, exceptions, alloca) rt_ret finds the right place: see rt.S.
 //   * x86 flags live in NZCV as after a subtraction (C clear: borrow), the byte for the parity flag in w15. Both are only
 //     computed where a later instruction reads them.
+//   * xmm0-7 are v8-v15. As on Windows no function keeps them for its caller; helpers in C do (see helper()).
 //   * Within a basic block x87 registers are kept in d16-d31; at its end they go back to the stack in memory.
 #include <algorithm>
 #include <cstdarg>
@@ -261,10 +262,12 @@ static int fl_def(const Insn &i) {
     case CMPXCHG8B: return FZ;
     case CALL: case CALLI: case RET: case JMPI: case INT: return FALL;         // nothing is passed in flags
     case FPU: if ((i.esc == 3 || i.esc == 7) && i.modrm >= 0xe8 && i.modrm < 0xf8) return FC | FP | FZ; return 0;
+    case SIMD: return (i.sop == 0x2e || i.sop == 0x2f) && (i.pfx == 0 || i.pfx == 0x66) ? FALL : 0;     // comiss and its like
     default: return 0;
     }
 }
 
+static bool sse;                                        // the module has SSE code
 struct Block { uint32_t a, end; uint32_t succ[2]; uint8_t use, def, in, out; };
 static vector<Block> blocks;
 static int block_at(uint32_t a) {
@@ -278,6 +281,7 @@ static void make_blocks() {
         for (uint32_t p = a;;) {
             Insn i;
             decode(p, i);
+            if (i.op == SIMD && i.sop) sse = true;
             b.use |= fl_use(i) & ~b.def; b.def |= fl_def(i);
             b.end = p + std::max<int>(i.len, 1);
             if (i.op == JCC || i.op == LOOP || i.op == LOOPE || i.op == LOOPNE || i.op == JECXZ) { b.succ[0] = i.o[0].v; b.succ[1] = i.next(); break; }
@@ -471,7 +475,9 @@ static Fpu fp;
 static void helper(const char *name, int live) {       // clobbers x0-x17 and NZCV unless flags are live
     fp.flush();
     if (live) { E("mrs x8, nzcv"); E("str x8, [x29, #%d]", CTX_NZCV); if (live & FP) E("str x15, [x29, #%d]", CTX_PF); }
+    if (sse) for (int k = 0; k < 8; k += 2) E("stp q%d, q%d, [x29, #%d]", 8 + k, 9 + k, CTX_XMM + 16 * k);       // C keeps their lower halves only
     E("bl %s", name);
+    if (sse) for (int k = 0; k < 8; k += 2) E("ldp q%d, q%d, [x29, #%d]", 8 + k, 9 + k, CTX_XMM + 16 * k);
     if (live) { E("ldr x8, [x29, #%d]", CTX_NZCV); E("msr nzcv, x8"); if (live & FP) E("ldr x15, [x29, #%d]", CTX_PF); }
 }
 static void trap(const Insn &i, const char *what) {
@@ -867,6 +873,126 @@ comi: {                                                                        /
     return; }
 }
 
+// ---- SSE and SSE2. v0-v5 are free here; NZCV only changes in comiss and its like.
+// Where a result is one number the rest of the register stays as it is, and a load of one number clears it.
+static void not_int(const char *f, int s, const char *w) {     // w8 or the "indefinite" of x86: f = d%d holds the rounded-to-be number, x8 its 64-bit integer
+    int l = local_label++;
+    E("sxtw x10, w8"); E("eor x10, x10, x8"); E("fcmeq d1, %s%d, %s%d", f, s, f, s); E("fmov x11, d1"); E("orn x10, x10, x11");
+    E("cbz x10, Lx%d", l); E("mov w8, #0x80000000"); out += "Lx" + std::to_string(l) + ":\n"; (void)w;
+}
+static bool simd(const Insn &i, int live) {
+    const Operand &m = i.o[0]; bool rg = m.k == REG; int d = 8 + (i.modrm >> 3 & 7), g = i.modrm >> 3 & 7, im_ = i.imm; uint8_t op = i.sop, px = i.pfx;
+    bool pd = px == 0x66, ps = px == 0, ss = px == 0xf3, sd = px == 0xf2, one = ss || sd; char c = one ? (ss ? 's' : 'd') : 'q'; const char *T = pd || sd ? "2d" : "4s";
+    auto src = [&](char k, int tmp) { if (rg) return 8 + m.reg; int z = k == 'q' ? 16 : k == 'd' ? 8 : k == 's' ? 4 : 2; E("ldr %c%d, %s", k, tmp, mem(m, z).c_str()); return tmp; };
+    auto sto = [&](char k, int r) { int z = k == 'q' ? 16 : k == 'd' ? 8 : k == 's' ? 4 : 2; E("str %c%d, %s", k, r, mem(m, z).c_str()); };
+    auto part = [&](int from) { E("mov v%d.%c[0], v%d.%c[0]", d, ss ? 's' : 'd', from, ss ? 's' : 'd'); };     // the low number goes into the register
+    auto three = [&](const char *n, const char *t) { int s = src('q', 1); E("%s v%d.%s, v%d.%s, v%d.%s", n, d, t, d, t, s, t); return true; };
+    if (!op) return false;
+    switch (op) {
+    case 0x10: case 0x28: case 0x6f: case 0x11: case 0x29: case 0x7f: case 0x2b: case 0xe7: {
+        bool to = op == 0x11 || op == 0x29 || op == 0x7f || op == 0x2b || op == 0xe7;
+        if ((op == 0x6f || op == 0x7f || op == 0xe7) && (ps || sd)) return false;               // MMX
+        if (one && op < 0x12) {
+            if (!rg) { if (to) sto(c, d); else E("ldr %c%d, %s", c, d, mem(m, ss ? 4 : 8).c_str()); }
+            else if (to) E("mov v%d.%c[0], v%d.%c[0]", 8 + m.reg, c, d, c); else part(8 + m.reg);
+            return true;
+        }
+        if (op == 0x28 || op == 0x29 || op == 0x2b) if (one) return false;
+        if (!rg) { if (to) sto('q', d); else E("ldr q%d, %s", d, mem(m, 16).c_str()); }
+        else { int s = 8 + m.reg; if (s != d) { if (to) E("mov v%d.16b, v%d.16b", s, d); else E("mov v%d.16b, v%d.16b", d, s); } }
+        return true; }
+    case 0x12: if (one) return false; if (rg) { if (pd) return false; E("mov v%d.d[0], v%d.d[1]", d, 8 + m.reg); } else { src('d', 1); E("mov v%d.d[0], v1.d[0]", d); } return true;
+    case 0x16: if (one) return false; if (rg) { if (pd) return false; E("mov v%d.d[1], v%d.d[0]", d, 8 + m.reg); } else { src('d', 1); E("mov v%d.d[1], v1.d[0]", d); } return true;
+    case 0x13: if (one || rg) return false; sto('d', d); return true;
+    case 0x17: if (one || rg) return false; E("mov d1, v%d.d[1]", d); sto('d', 1); return true;
+    case 0x14: if (one) return false; return three("zip1", T);
+    case 0x15: if (one) return false; return three("zip2", T);
+    case 0x2a: { if (!one) return false; const char *w = get(Operand(rg ? Decoder::reg(m.reg, 4) : [&] { Operand o = m; o.size = 4; return o; }()), "w8"); E("scvtf %c0, %s", c, w); part(0); return true; }
+    case 0x2c: case 0x2d: {
+        if (!one) return false; int s = src(c, 0); if (ss) { E("fcvt d0, s%d", s); s = 0; } if (op == 0x2d) { E("frintn d0, d%d", s); s = 0; }
+        E("fcvtzs x8, d%d", s); not_int("d", s, "w8"); put_reg(g, 4, "w8"); return true; }
+    case 0x2e: case 0x2f: {
+        if (one) return false; char k = pd ? 'd' : 's'; int s = src(k, 1); E("fcmp %c%d, %c%d", k, d, k, s);
+        if (live & FP) E("cset w15, vc");                                     // as fcomi; S and O are clear
+        E("cset w8, eq"); E("cset w9, mi"); E("cset w10, vs"); E("orr w8, w8, w10"); E("orr w9, w9, w10"); E("eor w9, w9, #1"); E("bfi w9, w8, #1, #1"); E("rmif x9, #63, #15");
+        return true; }
+    case 0x50: if (one || !rg) return false;
+        E("fmov x8, d%d", 8 + m.reg); E("mov x9, v%d.d[1]", 8 + m.reg);
+        if (pd) { E("lsr x8, x8, #63"); E("lsr x9, x9, #63"); E("orr w8, w8, w9, lsl #1"); }
+        else { E("lsr x10, x8, #63"); E("ubfx w8, w8, #31, #1"); E("orr w8, w8, w10, lsl #1"); E("lsr x10, x9, #63"); E("ubfx w9, w9, #31, #1"); E("orr w9, w9, w10, lsl #1"); E("orr w8, w8, w9, lsl #2"); }
+        put_reg(g, 4, "w8"); return true;
+    case 0x51: { int s = src(c, 1); if (one) { E("fsqrt %c0, %c%d", c, c, s); part(0); } else E("fsqrt v%d.%s, v%d.%s", d, T, s, T); return true; }
+    case 0x54: case 0xdb: if (op == 0xdb && !pd) return false; if (one) return false; return three("and", "16b");
+    case 0x56: case 0xeb: if (op == 0xeb && !pd) return false; if (one) return false; return three("orr", "16b");
+    case 0x57: case 0xef: if (op == 0xef && !pd) return false; if (one) return false; if (rg && 8 + m.reg == d) { E("movi v%d.2d, #0", d); return true; } return three("eor", "16b");
+    case 0x55: case 0xdf: { if (op == 0xdf && !pd) return false; if (one) return false; int s = src('q', 1); E("bic v%d.16b, v%d.16b, v%d.16b", d, s, d); return true; }
+    case 0x58: case 0x59: case 0x5c: case 0x5e: {
+        const char *n = op == 0x58 ? "fadd" : op == 0x59 ? "fmul" : op == 0x5c ? "fsub" : "fdiv";
+        if (!one) return three(n, T); int s = src(c, 1); E("%s %c0, %c%d, %c%d", n, c, c, d, c, s); part(0); return true; }
+    case 0x5d: case 0x5f: {                                                    // the second one if they are equal or either is no number
+        int s = src(c, 1); E("fcmgt v0.%s, v%d.%s, v%d.%s", T, op == 0x5d ? s : d, T, op == 0x5d ? d : s, T); E("bsl v0.16b, v%d.16b, v%d.16b", d, s);
+        if (one) part(0); else E("mov v%d.16b, v0.16b", d); return true; }
+    case 0x5a: if (one) { int s = src(c, 1); E("fcvt %c0, %c%d", ss ? 'd' : 's', c, s); E("mov v%d.%c[0], v0.%c[0]", d, ss ? 'd' : 's', ss ? 'd' : 's'); }
+        else if (ps) { int s = src('d', 1); E("fcvtl v%d.2d, v%d.2s", d, s); } else { int s = src('q', 1); E("fcvtn v%d.2s, v%d.2d", d, s); } return true;
+    case 0x5b: { if (sd) return false; int s = src('q', 1); if (ps) { E("scvtf v%d.4s, v%d.4s", d, s); return true; }
+        if (pd) { E("frintn v1.4s, v%d.4s", s); s = 1; } E("fcvtzs v0.4s, v%d.4s", s); E("movi v2.4s, #0x4f, lsl #24"); E("fcmgt v2.4s, v2.4s, v%d.4s", s); E("movi v3.4s, #0x80, lsl #24"); E("bsl v2.16b, v0.16b, v3.16b"); E("mov v%d.16b, v2.16b", d); return true; }
+    case 0xe6: { if (ps) return false; if (ss) { int s = src('d', 1); E("sxtl v0.2d, v%d.2s", s); E("scvtf v%d.2d, v0.2d", d); return true; }
+        int s = src('q', 1); if (sd) { E("frintn v1.2d, v%d.2d", s); s = 1; } E("fcvtzs v0.2d, v%d.2d", s); E("sqxtn v0.2s, v0.2d"); E("mov x8, #0x41e0000000000000"); E("dup v2.2d, x8"); E("fcmgt v2.2d, v2.2d, v%d.2d", s); E("xtn v2.2s, v2.2d");
+        E("movi v3.2s, #0x80, lsl #24"); E("bsl v2.8b, v0.8b, v3.8b"); E("fmov d%d, d2", d); return true; }
+    case 0xc2: { int s = src(c, 1), q = im_ & 3; if (im_ > 7) return false;
+        if (q == 0) E("fcmeq v0.%s, v%d.%s, v%d.%s", T, d, T, s, T); else if (q == 1) E("fcmgt v0.%s, v%d.%s, v%d.%s", T, s, T, d, T); else if (q == 2) E("fcmge v0.%s, v%d.%s, v%d.%s", T, s, T, d, T);
+        else { E("fcmeq v0.%s, v%d.%s, v%d.%s", T, d, T, d, T); E("fcmeq v2.%s, v%d.%s, v%d.%s", T, s, T, s, T); E("and v0.16b, v0.16b, v2.16b"); }
+        if ((q == 3) != (im_ > 3)) E("mvn v0.16b, v0.16b"); if (one) part(0); else E("mov v%d.16b, v0.16b", d); return true; }
+    case 0xc6: { if (one) return false; int s = src('q', 1); if (pd) { E("mov v0.d[0], v%d.d[%d]", d, im_ & 1); E("mov v0.d[1], v%d.d[%d]", s, im_ >> 1 & 1); }
+        else for (int k = 0; k < 4; k++) E("mov v0.s[%d], v%d.s[%d]", k, k < 2 ? d : s, im_ >> 2 * k & 3); E("mov v%d.16b, v0.16b", d); return true; }
+    case 0x70: { if (ps) return false; int s = src('q', 1); const char *v = "v0"; (void)v;
+        if (pd) { if (im_ == (im_ & 3) * 0x55) { E("dup v%d.4s, v%d.s[%d]", d, s, im_ & 3); return true; } for (int k = 0; k < 4; k++) E("mov v0.s[%d], v%d.s[%d]", k, s, im_ >> 2 * k & 3); }
+        else { int h = ss ? 4 : 0; E("mov v0.16b, v%d.16b", s); for (int k = 0; k < 4; k++) E("mov v0.h[%d], v%d.h[%d]", h + k, s, h + (im_ >> 2 * k & 3)); }
+        E("mov v%d.16b, v0.16b", d); return true; }
+    case 0xae: switch (g) {
+        case 2: if (rg) return false; E("ldr w8, %s", mem(m, 4).c_str()); E("str w8, [x29, #%d]", CTX_MXCSR); return true;    // rounding other than to nearest is not followed
+        case 3: if (rg) return false; E("ldr w8, [x29, #%d]", CTX_MXCSR); E("str w8, %s", mem(m, 4).c_str()); return true;
+        case 5: case 6: case 7: return rg; }
+        return false;
+    }
+    if (ss && op == 0x7e) { if (rg) E("fmov d%d, d%d", d, 8 + m.reg); else E("ldr d%d, %s", d, mem(m, 8).c_str()); return true; }
+    if (!pd) return false;
+    switch (op) {
+    case 0x6e: if (rg) E("fmov s%d, %s", d, W[m.reg]); else E("ldr s%d, %s", d, mem(m, 4).c_str()); return true;
+    case 0x7e: if (rg) { E("fmov w8, s%d", d); put_reg(m.reg, 4, "w8"); } else sto('s', d); return true;
+    case 0xd6: if (rg) E("fmov d%d, d%d", 8 + m.reg, d); else sto('d', d); return true;
+    case 0x60: return three("zip1", "16b"); case 0x61: return three("zip1", "8h"); case 0x62: return three("zip1", "4s"); case 0x6c: return three("zip1", "2d");
+    case 0x68: return three("zip2", "16b"); case 0x69: return three("zip2", "8h"); case 0x6a: return three("zip2", "4s"); case 0x6d: return three("zip2", "2d");
+    case 0x63: case 0x67: case 0x6b: { int s = src('q', 1); const char *n = op == 0x67 ? "sqxtun" : "sqxtn", *a = op == 0x6b ? "4h" : "8b", *b = op == 0x6b ? "8h" : "16b", *f = op == 0x6b ? "4s" : "8h";
+        E("%s v0.%s, v%d.%s", n, a, d, f); E("%s2 v0.%s, v%d.%s", n, b, s, f); E("mov v%d.16b, v0.16b", d); return true; }
+    case 0x64: return three("cmgt", "16b"); case 0x65: return three("cmgt", "8h"); case 0x66: return three("cmgt", "4s");
+    case 0x74: return three("cmeq", "16b"); case 0x75: return three("cmeq", "8h"); case 0x76: return three("cmeq", "4s");
+    case 0xfc: return three("add", "16b"); case 0xfd: return three("add", "8h"); case 0xfe: return three("add", "4s"); case 0xd4: return three("add", "2d");
+    case 0xf8: return three("sub", "16b"); case 0xf9: return three("sub", "8h"); case 0xfa: return three("sub", "4s"); case 0xfb: return three("sub", "2d");
+    case 0xdc: return three("uqadd", "16b"); case 0xdd: return three("uqadd", "8h"); case 0xec: return three("sqadd", "16b"); case 0xed: return three("sqadd", "8h");
+    case 0xd8: return three("uqsub", "16b"); case 0xd9: return three("uqsub", "8h"); case 0xe8: return three("sqsub", "16b"); case 0xe9: return three("sqsub", "8h");
+    case 0xda: return three("umin", "16b"); case 0xde: return three("umax", "16b"); case 0xea: return three("smin", "8h"); case 0xee: return three("smax", "8h");
+    case 0xe0: return three("urhadd", "16b"); case 0xe3: return three("urhadd", "8h"); case 0xd5: return three("mul", "8h");
+    case 0xe4: case 0xe5: case 0xf5: { int s = src('q', 1); char u = op == 0xe4 ? 'u' : 's'; E("%cmull v0.4s, v%d.4h, v%d.4h", u, d, s); E("%cmull2 v2.4s, v%d.8h, v%d.8h", u, d, s); E("%s v%d.%s, v0.%s, v2.%s", op == 0xf5 ? "addp" : "uzp2", d, op == 0xf5 ? "4s" : "8h", op == 0xf5 ? "4s" : "8h", op == 0xf5 ? "4s" : "8h"); return true; }
+    case 0xf4: { int s = src('q', 1); E("xtn v0.2s, v%d.2d", d); E("xtn v2.2s, v%d.2d", s); E("umull v%d.2d, v0.2s, v2.2s", d); return true; }
+    case 0xf6: { int s = src('q', 1); E("uabd v0.16b, v%d.16b, v%d.16b", d, s); E("uaddlp v0.8h, v0.16b"); E("uaddlp v0.4s, v0.8h"); E("uaddlp v%d.2d, v0.4s", d); return true; }
+    case 0xd7: if (!rg) return false; E("mov x8, #0x0201"); E("movk x8, #0x0804, lsl #16"); E("movk x8, #0x2010, lsl #32"); E("movk x8, #0x8040, lsl #48"); E("dup v1.2d, x8"); E("sshr v0.16b, v%d.16b, #7", 8 + m.reg); E("and v0.16b, v0.16b, v1.16b");
+        E("ext v1.16b, v0.16b, v0.16b, #8"); E("zip1 v0.16b, v0.16b, v1.16b"); E("addv h0, v0.8h"); E("fmov w8, s0"); put_reg(g, 4, "w8"); return true;
+    case 0xc4: if (rg) E("mov v%d.h[%d], %s", d, im_ & 7, W[m.reg]); else { Operand o = m; o.size = 2; E("mov v%d.h[%d], %s", d, im_ & 7, get(o, "w8")); } return true;
+    case 0xc5: if (!rg) return false; E("umov w8, v%d.h[%d]", 8 + m.reg, im_ & 7); put_reg(g, 4, "w8"); return true;
+    case 0x71: case 0x72: case 0x73: { if (!rg) return false; int s = 8 + m.reg, bits = op == 0x71 ? 16 : op == 0x72 ? 32 : 64, n = im_; const char *t = bits == 16 ? "8h" : bits == 32 ? "4s" : "2d"; if (!n) return true;
+        if (op == 0x73 && (g == 3 || g == 7)) { if (n > 15) { E("movi v%d.2d, #0", s); return true; } E("movi v0.2d, #0"); if (g == 3) E("ext v%d.16b, v%d.16b, v0.16b, #%d", s, s, n); else E("ext v%d.16b, v0.16b, v%d.16b, #%d", s, s, 16 - n); return true; }
+        if (g == 4 && op != 0x73) { E("sshr v%d.%s, v%d.%s, #%d", s, t, s, t, std::min(n, bits - 1)); return true; }
+        if (g != 2 && g != 6) return false; if (n >= bits) { E("movi v%d.2d, #0", s); return true; }
+        E("%s v%d.%s, v%d.%s, #%d", g == 2 ? "ushr" : "shl", s, t, s, t, n); return true; }
+    case 0xd1: case 0xd2: case 0xd3: case 0xe1: case 0xe2: case 0xf1: case 0xf2: case 0xf3: {
+        int s = src('q', 1), bits = (op & 3) == 1 ? 16 : (op & 3) == 2 ? 32 : 64, l = local_label++; const char *t = bits == 16 ? "8h" : bits == 32 ? "4s" : "2d"; bool ar = op >> 4 == 0xe;
+        E("fmov x8, d%d", s); E("lsr x9, x8, #%d", bits == 16 ? 4 : bits == 32 ? 5 : 6); E("cbz x9, Lx%d", l); E("mov x8, #%d", ar ? bits - 1 : bits); out += "Lx" + std::to_string(l) + ":\n";
+        if (op < 0xf0) E("neg x8, x8"); E("dup v0.%s, %s", t, bits == 64 ? "x8" : "w8"); E("%s v%d.%s, v%d.%s, v0.%s", ar ? "sshl" : "ushl", d, t, d, t, t); return true; }
+    }
+    return false;
+}
+
 static void bit_op(const Insn &i, int live) {
     const Operand &o = i.o[0], &n = i.o[1];
     int bits = 8 * o.size;
@@ -1095,7 +1221,7 @@ static void insn(const Insn &i, int live) {
     case FPU: fpu(i, live); return;
     case INT3: trap(i, "int3"); return;
     case INT: trap(i, "int"); return;
-    case SIMD: trap(i, "mmx/sse"); return;
+    case SIMD: if (!simd(i, live)) trap(i, "mmx/sse"); return;
     case BAD: trap(i, "data or unknown"); return;
     default: trap(i, "unhandled"); return;
     }

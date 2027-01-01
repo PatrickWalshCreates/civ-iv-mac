@@ -9,6 +9,7 @@
 struct ShaderInfo {
     int major = 0, minor = 0; bool pixel = false; unsigned words = 0;
     struct In { uint8_t usage, index, reg; }; std::vector<In> in;      // vertex inputs
+    struct Io { uint8_t usage, index, reg, mask; }; std::vector<Io> io;  // version 3: what a vertex shader puts out, a pixel shader takes in
     int nconst = 0; bool relative = false;                             // constants used
     struct Def { int reg; float v[4]; }; std::vector<Def> defs;
     struct DefI { int reg; int v[4]; }; std::vector<DefI> defi; std::vector<std::pair<int, bool>> defb;

@@ -10,7 +10,7 @@ int main(int argc, char **argv) {
     for (int k = 1; k < argc; k++) {
         NSData *d = [NSData dataWithContentsOfFile:@(argv[k])]; const uint8_t *b = (const uint8_t *)d.bytes; std::vector<uint32_t> w(d.length / 4 + 70000, 0xffff); memcpy(w.data(), b, d.length & ~3ul); 
         for (size_t i = 0; i < d.length / 4; i++) {
-            uint32_t v = w[i], h = v >> 16; if ((h != 0xfffe && h != 0xffff) || (v & 0xffff) < 0x101 || (v & 0xffff) > 0x200 || (v & 255) > 4 || (i > 2 && w[i - 3] == 0x42415443)) continue;
+            uint32_t v = w[i], h = v >> 16; if ((h != 0xfffe && h != 0xffff) || (v & 0xffff) < 0x101 || (v & 0xffff) > 0x300 || (v & 255) > 4 || (i > 2 && w[i - 3] == 0x42415443)) continue;
             ShaderInfo s = shader_scan(&w[i]); if (!s.ok || !seen.insert(std::string((char *)&w[i], s.words * 4)).second) continue;
             std::string t; if (s.pixel) { PKey p = {}; p.alpha = 5; p.fog = 1; t = shader_pixel(&w[i], s, p); ps++; } else { VKey q = {}; t = shader_vertex(&w[i], s, q); vs++; }
             if (t.empty()) { bad++; printf("%s +%zx: not translated\n", argv[k], i * 4); } else src.push_back(t);

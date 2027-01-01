@@ -143,7 +143,11 @@ FN _rt_div0
 
 // uint32_t rt_enter(Ctx *, uint32_t addr): runs guest code; esp points to the magic return address
 FN _rt_enter
-    stp x29, x30, [sp, #-112]!
+    stp x29, x30, [sp, #-176]!
+    stp d8, d9, [sp, #112]
+    stp d10, d11, [sp, #128]
+    stp d12, d13, [sp, #144]
+    stp d14, d15, [sp, #160]
     stp x19, x20, [sp, #16]
     stp x21, x22, [sp, #32]
     stp x23, x24, [sp, #48]
@@ -175,7 +179,11 @@ FN _rt_enter_ret
     ldp x23, x24, [sp, #48]
     ldp x25, x26, [sp, #64]
     ldp x27, x28, [sp, #80]
-    ldp x29, x30, [sp], #112
+    ldp d8, d9, [sp, #112]
+    ldp d10, d11, [sp, #128]
+    ldp d12, d13, [sp, #144]
+    ldp d14, d15, [sp, #160]
+    ldp x29, x30, [sp], #176
     ret
 
 // ---- d0 to an integer in x8, rounded as the x87 control word says. NZCV and all but x8-x10, d1 stay.

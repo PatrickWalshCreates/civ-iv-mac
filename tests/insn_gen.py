@@ -72,6 +72,42 @@ t(f'fld {A}\nfld {B}\nfxch st(1)\nfstp {D}\nfstp {A}', 0); t(f'fld1\nfldz\nfldpi
 t(f'fld {A}\nfst {F4}\nfstp {D}', 0); t(f'fld {A}\nfstp tbyte ptr [SI+100]\nfld tbyte ptr [SI+100]{OUT}', 0); t(f'fldl2e\nfldln2\nfaddp st(1), st(0)\nfldlg2\nfmulp st(1), st(0){OUT}', 0)
 t(f'fld {A}\nfld {B}\ncall 2f\njmp 3f\n2: fmulp st(1), st(0)\nret\n3: fadd {A}{OUT}', 0)                       # x87 values passed to a function
 
+# SSE and SSE2: xmm1 from [SI+128], xmm2 from [SI+144]; the result goes to [SI+160]. The data are floats, doubles or integers in turn.
+XA, XB, XO = '[SI+128]', '[SI+144]', '[SI+160]'
+def x(s, f=0, out='xmm1'): t(f'movups xmm1, xmmword ptr {XA}\nmovups xmm2, xmmword ptr {XB}\n{s}\nmovups xmmword ptr {XO}, {out}', f)
+both = lambda op, z='xmmword': (x(f'{op} xmm1, xmm2'), x(f'{op} xmm1, {z} ptr {XB}'), x(f'{op} xmm1, xmm1'))
+for op in 'add sub mul div min max'.split():
+    both(op + 'ps'); both(op + 'pd'); both(op + 'ss', 'dword'); both(op + 'sd', 'qword')
+both('sqrtps'); both('sqrtpd'); both('sqrtss', 'dword'); both('sqrtsd', 'qword')
+for op in """andps andpd andnps andnpd orps orpd xorps xorpd unpcklps unpcklpd unpckhps unpckhpd pand pandn por pxor punpcklbw punpcklwd punpckldq punpcklqdq punpckhbw punpckhwd
+    punpckhdq punpckhqdq packsswb packuswb packssdw pcmpgtb pcmpgtw pcmpgtd pcmpeqb pcmpeqw pcmpeqd paddb paddw paddd paddq psubb psubw psubd psubq paddusb paddusw paddsb paddsw psubusb psubusw
+    psubsb psubsw pminub pmaxub pminsw pmaxsw pavgb pavgw pmullw pmulhw pmulhuw pmaddwd pmuludq psadbw cvtdq2ps cvtps2dq cvttps2dq cvtpd2ps cvtpd2dq cvttpd2dq""".split(): both(op)
+for op in ('cvtps2pd', 'cvtdq2pd', 'cvtsd2ss'): both(op, 'qword')
+both('cvtss2sd', 'dword')
+for n in range(8):
+    for s, z in (('ps', 'xmmword'), ('pd', 'xmmword'), ('ss', 'dword'), ('sd', 'qword')): x(f'cmp{s} xmm1, xmm2, {n}'); x(f'cmp{s} xmm1, {z} ptr {XB}, {n}')
+for n in (0, 0x1b, 0x55, 0xe4, 0x93, 0xff, 1, 2): x(f'shufps xmm1, xmm2, {n}'); x(f'shufpd xmm1, xmm2, {n & 3}'); x(f'pshufd xmm1, xmm2, {n}'); x(f'pshuflw xmm1, xmm2, {n}'); x(f'pshufhw xmm1, xmmword ptr {XB}, {n}'); x(f'shufps xmm1, xmm1, {n}')
+for op in 'psrlw psrld psrlq psraw psrad psllw pslld psllq'.split():
+    for n in (0, 1, 7, 15, 16, 31, 32, 63, 64, 200): x(f'{op} xmm1, {n}'); x(f'mov ecx, {n}\nmovd xmm2, ecx\n{op} xmm1, xmm2')
+    x(f'{op} xmm1, xmm2')
+for n in (0, 1, 4, 8, 15, 16, 40): x(f'psrldq xmm1, {n}'); x(f'pslldq xmm1, {n}')
+for op in 'ss sd'.split():
+    z = {'ss': 'dword', 'sd': 'qword'}[op]
+    for c in ('cvtt', 'cvt'): t(f'{c}{op}2si eax, {z} ptr {XB}', 0); t(f'movups xmm2, xmmword ptr {XB}\n{c}{op}2si edx, xmm2', 0)
+    x(f'cvtsi2{op} xmm1, eax'); x(f'cvtsi2{op} xmm1, dword ptr {XB}'); x(f'mov{op} xmm1, xmm2'); x(f'mov{op} xmm1, {z} ptr {XB}'); x(f'mov{op} {z} ptr [SI+176], xmm1')
+    p = {'ss': '', 'sd': ''}[op]
+    for c in ('comi', 'ucomi'):
+        for o in ('xmm2', f'{z} ptr {XB}', 'xmm1'): x(f'{c}{op} xmm1, {o}', ALL & ~0)
+        x(f'{c}{op} xmm1, xmm2\nseta al\nsetb ah\nsete dl\nsetp dh'); x(f'{c}{op} xmm1, xmm2\nja 1f\nmov ebx, 5\n1: nop'); x(f'{c}{op} xmm1, xmm2\njp 1f\nmov ebx, 5\n1: nop'); x(f'{c}{op} xmm1, xmm2\nlahf\ntest ah, 0x44\nmov eax, 0\nsetnp al')
+x('movaps xmm1, xmm2'); x('movaps xmm3, xmm1\naddps xmm3, xmm2', 0, 'xmm3'); x('movhlps xmm1, xmm2'); x('movlhps xmm1, xmm2')
+for p in 'ps pd'.split():
+    for h in 'hl': x(f'mov{h}{p} xmm1, qword ptr {XB}'); x(f'mov{h}{p} qword ptr [SI+176], xmm1')
+    x(f'movmsk{p} eax, xmm1'); x(f'movnt{p} xmmword ptr [SI+176], xmm1')
+x('pmovmskb eax, xmm2'); x('movd xmm1, eax'); x(f'movd xmm1, dword ptr {XB}'); x('movd edx, xmm1'); x('movd dword ptr [SI+176], xmm1'); x(f'movq xmm1, qword ptr {XB}'); x('movq xmm1, xmm2'); x('movq qword ptr [SI+176], xmm1'); x('movdqa xmm1, xmm2'); x(f'movdqu xmm1, xmmword ptr {XB}'); x('movdqa xmmword ptr [SI+176], xmm1'); x('movntdq xmmword ptr [SI+176], xmm1')
+for n in (0, 3, 7): x(f'pinsrw xmm1, eax, {n}'); x(f'pinsrw xmm1, word ptr {XB}, {n}'); x(f'pextrw eax, xmm1, {n}')
+t('mov dword ptr [SI+176], 0x9fc0\nldmxcsr dword ptr [SI+176]\nstmxcsr dword ptr [SI+180]\nmov dword ptr [SI+176], 0x1f80\nldmxcsr dword ptr [SI+176]', 0); x('fld1\nf2xm1\nfstp st(0)')     # a helper in C between them
+x('mov ecx, 23\nmov DI, SI\nadd DI, 600\ncld\nrep stosb\nsub DI, SI'); x('sub DI, DI\ncmp eax, ebx\naddps xmm1, xmm2\nminss xmm1, xmm2\npslld xmm1, xmm2\nsetb cl', 0)   # flags stay
+
 def body(k, s, wide):
     s = s.replace('SI', 'rsi' if wide else 'esi').replace('DI', 'rdi' if wide else 'edi')
     if not wide: s = s.replace('rbx', 'ebx').replace('rdx', 'edx')

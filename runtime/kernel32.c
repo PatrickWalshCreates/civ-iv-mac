@@ -290,6 +290,18 @@ static u32 expand(const char *s, char *o, u32 n) {
 }
 API(kernel32, ExpandEnvironmentStringsA, 3) { return expand(S(a[0]), S(a[1]), a[2]); }
 API(kernel32, ExpandEnvironmentStringsW, 3) { char s[1024], o[2048]; utf8_w(P(a[0]), s, sizeof s); expand(s, o, sizeof o); return put_w(o, P(a[1]), a[2]) + 1; }
+API(kernel32, GetEnvironmentVariableW, 3) { char t[256]; const char *v = getenv_(utf8_w(P(a[0]), t, sizeof t)); if (!v) { set_error(c, 203); return 0; } u32 n = (u32)strlen(v); if (n + 1 > a[2]) return n + 1; return put_w(v, P(a[1]), a[2]); }
+API(kernel32, EncodePointer, 1) { return a[0]; }
+API(kernel32, DecodePointer, 1) { return a[0]; }
+API(kernel32, InitializeSListHead, 1) { w64(a[0], 0); return 0; }
+API(kernel32, InterlockedFlushSList, 1) { return __atomic_exchange_n((u32 *)P(a[0]), 0, __ATOMIC_SEQ_CST); }
+API(kernel32, InitOnceBeginInitialize, 4) {               // 0 new, 1 someone is at it, 2 done
+    u32 *o = P(a[0]), was = 0; if (a[3]) w32(a[3], 0);
+    while (!__atomic_compare_exchange_n(o, &was, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { if (was == 2) { w32(a[2], 0); return 1; } if (a[1] & 1) return 0; was = 0; guest_unlock(); usleep(500); guest_lock(); }
+    w32(a[2], 1); return 1;
+}
+API(kernel32, InitOnceComplete, 3) { __atomic_store_n((u32 *)P(a[0]), a[1] & 4 ? 0 : 2, __ATOMIC_SEQ_CST); return 1; }
+API(kernel32, GetStartupInfoW, 1) { memset(P(a[0]), 0, 68); w32(a[0], 68); return 0; }
 API(kernel32, GetStartupInfoA, 1) { memset(P(a[0]), 0, 68); w32(a[0], 68); return 0; }
 API(kernel32, GetVersion, 0) { return 0x0a280105; }
 API(kernel32, GetVersionExA, 1) { u32 p = a[0]; w32(p + 4, 5); w32(p + 8, 1); w32(p + 12, 2600); w32(p + 16, 2); strcpy(S(p + 20), "Service Pack 3"); if (r32(p) >= 156) { w16(p + 148, 3); w16(p + 150, 0); w16(p + 152, 0x100); M[p + 154] = 1; } return 1; }
@@ -403,7 +415,14 @@ API(kernel32, GetModuleHandleA, 1) {
     set_error(c, 126); return 0;
 }
 API(kernel32, GetModuleHandleW, 1) { char t[512]; u32 s = a[0] ? gstr(utf8_w(P(a[0]), t, 512)) : 0; u32 r = kernel32_GetModuleHandleA(c, &s); gfree(s); return r; }
+// A file of that name next to the game goes first, as in Windows, and asks for the system's by its path: that one is ours.
+static u32 system_module(const char *p) {
+    const char *b = strrchr(p, '\\'); if (!b || b - p < 9 || strncasecmp(b - 9, "\\system32", 9)) return 0;
+    for (int k = 0; own[k]; k++) if (!strncasecmp(b + 1, own[k], strlen(own[k]))) return 0x7f000000 + 0x10000 * k;
+    return 0;
+}
 API(kernel32, LoadLibraryA, 1) {
+    u32 sys = system_module(S(a[0])); if (sys) return sys;
     Module *m = module_load(S(a[0]));
     if (m) return m->base;
     u32 h = kernel32_GetModuleHandleA(c, a);
@@ -433,6 +452,12 @@ static const char *mod_path(u32 h) {
     for (char *q = p; *q; q++) if (*q == '/') *q = '\\';
     return p;
 }
+static u32 handle_ex(Ctx *c, u32 flags, u32 what, u32 out, bool wide) {
+    u32 r; if (flags & 4) { Module *m = module_at(what); r = m ? m->base : 0; if (!r) set_error(c, 126); } else r = wide ? kernel32_GetModuleHandleW(c, &what) : kernel32_GetModuleHandleA(c, &what);
+    w32(out, r); return r != 0;
+}
+API(kernel32, GetModuleHandleExA, 3) { return handle_ex(c, a[0], a[1], a[2], false); }
+API(kernel32, GetModuleHandleExW, 3) { return handle_ex(c, a[0], a[1], a[2], true); }
 API(kernel32, GetModuleFileNameA, 3) { return put_a(mod_path(a[0]), S(a[1]), a[2]); }
 API(kernel32, GetModuleFileNameW, 3) { return put_w(mod_path(a[0]), P(a[1]), a[2]); }
 
@@ -525,6 +550,11 @@ API(kernel32, SetFilePointer, 4) {
     if (a[2]) w32(a[2], (u32)(r >> 32));
     set_error(c, 0); return (u32)r;
 }
+API(kernel32, SetFilePointerEx, 5) {
+    KObj *o = kobj(a[0]); if (!o || o->fd < 0) { set_error(c, 6); return 0; }
+    off_t r = lseek(o->fd, (i64)((u64)a[2] << 32 | a[1]), a[4] == 0 ? SEEK_SET : a[4] == 1 ? SEEK_CUR : SEEK_END); if (r < 0) { set_error(c, 131); return 0; }
+    if (a[3]) w64(a[3], r); return 1;
+}
 API(kernel32, SetEndOfFile, 1) { KObj *o = kobj(a[0]); return o && !ftruncate(o->fd, lseek(o->fd, 0, SEEK_CUR)); }
 API(kernel32, FlushFileBuffers, 1) { return 1; }
 API(kernel32, GetFileSize, 2) { KObj *o = kobj(a[0]); struct stat st; if (!o || fstat(o->fd, &st)) { set_error(c, 6); return INVALID; } if (a[1]) w32(a[1], (u32)(st.st_size >> 32)); set_error(c, 0); return (u32)st.st_size; }
@@ -554,6 +584,7 @@ API(kernel32, DeleteFileW, 1) { return ok(c, unlink(HW(a[0]))); }
 static u32 move_(Ctx *c, const char *x, const char *y, bool replace) { struct stat s; if (!replace && !stat(y, &s) && strcasecmp(x, y)) { set_error(c, 183); return 0; } return ok(c, rename(x, y)); }
 API(kernel32, MoveFileA, 2) { return move_(c, HA(a[0]), HA(a[1]), false); }
 API(kernel32, MoveFileW, 2) { return move_(c, HW(a[0]), HW(a[1]), false); }
+API(kernel32, MoveFileExW, 3) { return move_(c, HW(a[0]), HW(a[1]), a[2] & 1); }
 API(kernel32, MoveFileExA, 3) { return move_(c, HA(a[0]), HA(a[1]), a[2] & 1); }
 static u32 copy_(Ctx *c, const char *x, const char *y, bool keep) {
     struct stat s; if (keep && !stat(y, &s)) { set_error(c, 80); return 0; }
@@ -650,6 +681,7 @@ static u32 find_(Ctx *c, const char *win, u32 p, bool wide) {
 }
 API(kernel32, FindFirstFileA, 2) { char t[1024]; return find_(c, utf8_a(S(a[0]), t, sizeof t), a[1], false); }
 API(kernel32, FindFirstFileW, 2) { char t[1024]; return find_(c, utf8_w(P(a[0]), t, sizeof t), a[1], true); }
+API(kernel32, FindFirstFileExW, 6) { char t[1024]; return find_(c, utf8_w(P(a[0]), t, sizeof t), a[2], true); }
 API(kernel32, FindNextFileA, 2) { KObj *o = kobj(a[0]); if (o && find_fill(o, a[1], false)) return 1; set_error(c, 18); return 0; }
 API(kernel32, FindNextFileW, 2) { KObj *o = kobj(a[0]); if (o && find_fill(o, a[1], true)) return 1; set_error(c, 18); return 0; }
 API(kernel32, FindClose, 1) { return kernel32_CloseHandle(c, a); }
@@ -721,6 +753,29 @@ static u32 ini_get(const char *sec, const char *key, const char *def, char *out,
     return n ? (u32)strlen(out) : 0;
 }
 API(kernel32, GetPrivateProfileStringA, 6) { if (!a[0] || !a[1]) { if (a[4]) M[a[3]] = 0; return 0; } return ini_get(S(a[0]), S(a[1]), S(a[2]), S(a[3]), a[4], HA(a[5])); }
+// The names of all sections (no sec), or a section's lines: each ends with 0, and the last with another.
+static u32 ini_list(const char *sec, u32 out, u32 n, const char *path) {
+    FILE *f = fopen(path, "r"); char l[2048]; bool in = false; u32 k = 0; if (!n) return 0;
+    while (f && fgets(l, sizeof l, f)) {
+        char *p = l; while (isspace((u8)*p)) p++;
+        char *e = p + strlen(p); while (e > p && isspace((u8)e[-1])) *--e = 0;
+        if (*p == '[') { char *q = strchr(p, ']'); if (q) *q = 0; p++; in = sec && !strcasecmp(p, sec); if (sec) continue; }
+        else if (!in || !*p || *p == ';') continue;
+        else { char *q = strchr(p, '='); if (q) { char *t = q; while (t > p && isspace((u8)t[-1])) t--; char *v = q + 1; while (isspace((u8)*v)) v++; *t++ = '='; memmove(t, v, strlen(v) + 1); } }
+        u32 m = (u32)strlen(p); if (k + m + 2 > n) { k = n - 2; break; }
+        put_w(p, P(out + 2 * k), n - k); k += m + 1;
+    }
+    if (f) fclose(f);
+    w16(out + 2 * k, 0); if (!k && n > 1) w16(out + 2, 0); return k;
+}
+API(kernel32, GetPrivateProfileSectionNamesW, 3) { return ini_list(NULL, a[0], a[1], HW(a[2])); }
+API(kernel32, GetPrivateProfileSectionW, 4) { char s[256]; return ini_list(utf8_w(P(a[0]), s, sizeof s), a[1], a[2], HW(a[3])); }
+API(kernel32, GetPrivateProfileStringW, 6) {
+    char s[256], k[256], d[1024], o[2048]; if (!a[0] || !a[1]) { if (a[4]) w16(a[3], 0); return 0; }
+    utf8_w(P(a[0]), s, sizeof s); utf8_w(P(a[1]), k, sizeof k); *d = 0; if (a[2]) utf8_w(P(a[2]), d, sizeof d);
+    ini_get(s, k, d, o, sizeof o, HW(a[5])); size_t l = strlen(o); if (l > 1 && (*o == '"' || *o == '\'') && o[l - 1] == *o) { o[l - 1] = 0; memmove(o, o + 1, l - 1); }
+    return a[4] ? put_w(o, P(a[3]), a[4]) : 0;
+}
 API(kernel32, GetPrivateProfileIntA, 4) { char t[64], d[16]; snprintf(d, 16, "%d", a[2]); ini_get(S(a[0]), S(a[1]), d, t, 64, HA(a[3])); return atoi(t); }
 // A new value goes in place of the old one, or at the end of its section. No key: the whole section goes; no value: the key does.
 API(kernel32, WritePrivateProfileStringA, 4) {

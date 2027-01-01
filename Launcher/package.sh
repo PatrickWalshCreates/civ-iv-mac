@@ -8,7 +8,7 @@ mkdir -p "$out" work/modules
 stage=$(mktemp -d "$out/stage.XXXXXX"); app="$stage/$name.app"; res="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$res"/{bin,lib,recomp} "$stage/o"
 target=arm64-apple-macos15
-swiftc -O -swift-version 5 -target $target -module-cache-path "$PWD/work/modules" $L/{main,Library,Mods,Updater,Art}.swift -o "$app/Contents/MacOS/CivIV" &
+swiftc -O -swift-version 5 -target $target -module-cache-path "$PWD/work/modules" $L/{main,Library,Mods,Addon,Updater,Art}.swift -o "$app/Contents/MacOS/CivIV" &
 clang++ -std=c++20 -O2 -target $target -o "$res/bin/x86a64" recomp/x86a64.cpp &
 for f in runtime/*.{c,m,mm,cpp,S}; do
   x=(); case $f in *.m|*.mm) x+=(-fobjc-arc);; esac; case $f in *.mm|*.cpp) x+=(-std=c++20);; esac

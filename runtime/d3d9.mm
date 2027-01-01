@@ -8,6 +8,7 @@
 #include "shader.h"
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -43,7 +44,7 @@ static bool depth_fmt(u32 f) { return f >= 70 && f <= 83; }
 struct Level { u32 mem = 0, row = 0, slice = 0; int w, h, d; bool dirty = false; u32 surf = 0; int lock = 0; };
 struct Texture : Object {
     const Fmt *f; u32 format; int w, h, d, levels, faces = 1, samples = 1; u32 usage, pool; bool solo = false, rt = false, ds = false, any = false, autogen = false;
-    id<MTLTexture> mtl, view, ms; u64 used = 0; vector<Level> lv;
+    id<MTLTexture> mtl, view, ms, srgb; u64 used = 0; vector<Level> lv;
     Level &at(int face, int l) { return lv[face * levels + l]; }
     ~Texture() { for (auto &l : lv) if (l.mem) gfree(l.mem); }
 };
@@ -101,7 +102,12 @@ struct Chunk { id<MTLBuffer> b; u64 serial; }; static vector<Chunk> chunks_free;
 static const u32 RING = 8 << 20;
 static u32 dev_guest, d3d_guest; static u32 rt0, ds0, back, autods; static u32 pp[14]; static bool have_dev; static int draws, frame_no;
 static u32 passes;
-static struct { u32 rt, ds; } pass;
+// Passes that stay open together. An add-on draws each object into the shadows and on the screen in turn; a new pass at every change would be
+// hundreds of them. So a pass waits while another is drawn, each in its own command buffer, for as long as neither reads or writes what the other writes:
+// then their order makes no difference. Anything else ends them all.
+struct Pass { id<MTLRenderCommandEncoder> enc; id<MTLCommandBuffer> cmd; id<MTLTexture> rt, ds; int face, level; const void *wr[2]; vector<const void *> reads; };
+static vector<Pass> open_; static int now_ = -1;
+static vector<id<MTLCommandBuffer>> sent; static std::shared_ptr<std::atomic<int>> unfinished;   // of this serial: committed already; how many the GPU has not finished
 static struct { bool c, d, s; double r, g, b, a, z; u32 st; } clr;
 static void next_ring(u32 need) {
     if (ring) chunks_free.push_back({ring, serial}); ring = nil; ring_at = 0;
@@ -110,14 +116,27 @@ static void next_ring(u32 need) {
     ring = [dev newBufferWithLength:std::max(need, RING) options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
 }
 static u8 *ring_get(u32 n, id<MTLBuffer> *b, NSUInteger *off) { if (!ring || ring_at + n > ring.length) next_ring(n); *b = ring; *off = ring_at; u8 *p = (u8 *)ring.contents + ring_at; ring_at += (n + 255) & ~255u; return p; }
-static void end_pass() { if (enc) { [enc endEncoding]; enc = nil; } }
 static id<MTLCommandBuffer> command() { if (!cmd) cmd = [queue commandBuffer]; return cmd; }
+static void send_uploads() { if (upblit) { [upblit endEncoding]; upblit = nil; [upcmd commit]; upcmd = nil; } }
+static void send(id<MTLCommandBuffer> c) {
+    u64 s = serial; auto left = unfinished; [c addCompletedHandler:^(id<MTLCommandBuffer> b) { if (b.error) logf_("[metal] %s", b.error.localizedDescription.UTF8String); if (--*left == 0) done_serial = s; }];
+    [c commit]; sent.push_back(c);
+}
+static void end_pass() {
+    if (open_.empty()) return;
+    for (auto &p : open_) [p.enc endEncoding]; enc = nil; now_ = -1;
+    if (open_.size() > 1) {                                  // the last one's command buffer goes on
+        send_uploads(); if (!unfinished) unfinished = std::make_shared<std::atomic<int>>(1);
+        for (size_t k = 0; k + 1 < open_.size(); k++) { ++*unfinished; send(open_[k].cmd); } cmd = open_.back().cmd;
+    }
+    open_.clear();
+}
 static void flush(bool wait = false) {
-    end_pass();
-    if (upblit) { [upblit endEncoding]; upblit = nil; [upcmd commit]; upcmd = nil; }
+    end_pass(); send_uploads();
     if (!cmd) { if (!wait) return; command(); }
-    u64 s = serial++; [cmd addCompletedHandler:^(id<MTLCommandBuffer> b) { if (b.error) logf_("[metal] %s", b.error.localizedDescription.UTF8String); done_serial = s; }];
-    [cmd commit]; if (wait) { id<MTLCommandBuffer> w = cmd; UNLOCKED([w waitUntilCompleted]); } cmd = nil;
+    if (!unfinished) unfinished = std::make_shared<std::atomic<int>>(1);
+    send(cmd); serial++; unfinished = nullptr; cmd = nil; vector<id<MTLCommandBuffer>> w; w.swap(sent);
+    if (wait) UNLOCKED(for (auto c : w) [c waitUntilCompleted]);
 }
 static id<MTLBlitCommandEncoder> uploader() { if (!upblit) { upcmd = [queue commandBuffer]; upblit = [upcmd blitCommandEncoder]; } return upblit; }
 
@@ -131,6 +150,14 @@ static void make_mtl(Texture *t) {
     t->mtl = [dev newTextureWithDescriptor:d]; t->view = t->mtl; if (!t->mtl) fatal("Metal: no texture %dx%d", t->w, t->h);
     if (t->f->sw) { const char *s = t->f->sw; t->view = [t->mtl newTextureViewWithPixelFormat:d.pixelFormat textureType:d.textureType levels:NSMakeRange(0, t->levels) slices:NSMakeRange(0, t->faces) swizzle:MTLTextureSwizzleChannelsMake(swz(s[0]), swz(s[1]), swz(s[2]), swz(s[3]))]; }
     if (t->samples > 1) { d.textureType = MTLTextureType2DMultisample; d.sampleCount = t->samples; d.mipmapLevelCount = 1; d.usage = MTLTextureUsageRenderTarget; t->ms = [dev newTextureWithDescriptor:d]; }
+}
+// The texture as a shader is to see it: with its colours made linear first if the sampler says so
+static id<MTLTexture> seen_as(Texture *t, int s) {
+    if (!st.samp[s][11] || !t->mtl) return t->view;
+    if (t->srgb) return t->srgb;
+    MTLPixelFormat f = t->f->mtl; f = f == MTLPixelFormatBGRA8Unorm ? MTLPixelFormatBGRA8Unorm_sRGB : f == MTLPixelFormatRGBA8Unorm ? MTLPixelFormatRGBA8Unorm_sRGB : f == MTLPixelFormatBC1_RGBA ? MTLPixelFormatBC1_RGBA_sRGB : f == MTLPixelFormatBC2_RGBA ? MTLPixelFormatBC2_RGBA_sRGB : f == MTLPixelFormatBC3_RGBA ? MTLPixelFormatBC3_RGBA_sRGB : f;
+    if (f == t->f->mtl) return t->view;
+    return t->srgb = [t->mtl newTextureViewWithPixelFormat:f textureType:t->view.textureType levels:NSMakeRange(0, t->levels) slices:NSMakeRange(0, t->faces) swizzle:t->view.swizzle];
 }
 static Texture *new_texture(int w, int h, int dd, int levels, u32 usage, u32 format, u32 pool, int faces, Kind k, int samples = 1) {
     const Fmt *f = fmt_(format); if (!f) { logf_("[d3d] format %x is not supported", format); return nullptr; }
@@ -183,13 +210,23 @@ static id<MTLFunction> compile(const std::string &s, const char *name) {
 
 // ---------------------------------------------------------------- drawing
 static Texture *surf_tex(u32 s) { return s ? as<Surface>(s)->t : nullptr; }
-static void begin_pass() {
-    if (enc && pass.rt == rt0 && pass.ds == ds0) return;
-    bool same = enc != nil; (void)same; end_pass();
-    Surface *r = as<Surface>(rt0), *d = ds0 ? as<Surface>(ds0) : nullptr; MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+static void begin_pass(const vector<const void *> &reads = {}) {       // reads: the textures drawn into that what follows looks at
+    Surface *r = as<Surface>(rt0), *d = ds0 ? as<Surface>(ds0) : nullptr; if (r) { make_mtl(r->t); upload(r->t); } if (d) make_mtl(d->t);
+    id<MTLTexture> mr = r ? r->t->ms ?: r->t->mtl : nil, md = d ? d->t->ms ?: d->t->mtl : nil; const void *wr[2] = {r ? r->t : nullptr, d ? d->t : nullptr};
+    auto has = [](auto &v, const void *t) { return t && std::find(std::begin(v), std::end(v), t) != std::end(v); };
+    int at = -1; bool clash = clr.c || clr.d || clr.s || open_.size() >= 4;
+    for (int k = 0; k < (int)open_.size(); k++) {
+        Pass &p = open_[k]; if (p.rt == mr && p.ds == md && (!r || (p.face == r->face && p.level == r->level))) { at = k; continue; }
+        for (auto t : wr) if (has(p.reads, t) || has(p.wr, t)) clash = true; for (auto t : reads) if (has(p.wr, t)) clash = true;
+    }
+    if (at >= 0 && open_.size() >= 4 && !clr.c && !clr.d && !clr.s) { clash = false; for (int k = 0; k < (int)open_.size(); k++) if (k != at) { Pass &p = open_[k]; for (auto t : wr) if (has(p.reads, t) || has(p.wr, t)) clash = true; for (auto t : reads) if (has(p.wr, t)) clash = true; } }
+    if (at >= 0 && !clash) { now_ = at; Pass &p = open_[at]; enc = p.enc; for (auto t : reads) if (!has(p.reads, t)) p.reads.push_back(t); return; }
+    if (clash) end_pass();
+    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
     if (r) { Texture *t = r->t; make_mtl(t); upload(t); auto ca = p.colorAttachments[0]; ca.texture = t->ms ?: t->mtl; ca.level = t->ms ? 0 : r->level; ca.slice = r->face; ca.loadAction = clr.c ? MTLLoadActionClear : MTLLoadActionLoad; ca.clearColor = MTLClearColorMake(clr.r, clr.g, clr.b, clr.a); if (t->ms) { ca.resolveTexture = t->mtl; ca.storeAction = MTLStoreActionStoreAndMultisampleResolve; } else ca.storeAction = MTLStoreActionStore; t->used = serial; }
     if (d) { Texture *t = d->t; make_mtl(t); p.depthAttachment.texture = p.stencilAttachment.texture = t->ms ?: t->mtl; p.depthAttachment.loadAction = clr.d ? MTLLoadActionClear : MTLLoadActionLoad; p.stencilAttachment.loadAction = clr.s ? MTLLoadActionClear : MTLLoadActionLoad; p.depthAttachment.clearDepth = clr.z; p.stencilAttachment.clearStencil = clr.st; p.depthAttachment.storeAction = p.stencilAttachment.storeAction = MTLStoreActionStore; t->used = serial; }
-    clr.c = clr.d = clr.s = false; enc = [command() renderCommandEncoderWithDescriptor:p]; passes++; pass.rt = rt0; pass.ds = ds0;
+    clr.c = clr.d = clr.s = false; id<MTLCommandBuffer> c = open_.empty() ? command() : [queue commandBuffer]; enc = [c renderCommandEncoderWithDescriptor:p]; passes++;
+    now_ = (int)open_.size(); open_.push_back({enc, c, mr, md, r ? r->face : 0, r ? r->level : 0, {wr[0], wr[1]}, reads});
     if (!enc) fatal("Metal: no render pass");
 }
 static void apply_clears() { if (clr.c || clr.d || clr.s) { end_pass(); begin_pass(); } }
@@ -208,6 +245,12 @@ static float rsf(int n) { return F(st.rs[n]); }
 enum { ZENABLE = 7, FILLMODE = 8, SHADEMODE = 9, ZWRITE = 14, ALPHATEST = 15, SRCBLEND = 19, DESTBLEND = 20, CULLMODE = 22, ZFUNC = 23, ALPHAREF = 24, ALPHAFUNC = 25, ALPHABLEND = 27, FOGENABLE = 28, SPECULAR = 29, FOGCOLOR = 34, FOGTABLE = 35, FOGSTART = 36, FOGEND = 37, FOGDENSITY = 38, RANGEFOG = 48, STENCIL = 52, SFAIL, SZFAIL, SPASS, SFUNC, SREF, SMASK, SWMASK, TFACTOR = 60, CLIPPING = 136, LIGHTING = 137, AMBIENT = 139, FOGVERTEX = 140, COLORVERTEX = 141, LOCALVIEWER = 142, NORMALIZE = 143, DIFFSRC = 145, SPECSRC = 146, AMBSRC = 147, EMISSRC = 148, VBLEND = 151, CLIPPLANES = 152, PSIZE_ = 154, PSIZEMIN, PSPRITE, PSCALE, PSCALEA, PSCALEB, PSCALEC, PSIZEMAX = 166, COLORWRITE = 168, BLENDOP = 171, SCISSOR = 174, SLOPEBIAS = 175, TWOSIDED = 185, CCWSFAIL, CCWZFAIL, CCWPASS, CCWFUNC, BLENDFACTOR = 193, DEPTHBIAS = 195, SEPALPHA = 206, SRCBLENDA, DESTBLENDA, BLENDOPA };
 
 static void mul(const float *a, const float *b, float *o) { float t[16]; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) t[4 * i + j] = a[4 * i] * b[j] + a[4 * i + 1] * b[4 + j] + a[4 * i + 2] * b[8 + j] + a[4 * i + 3] * b[12 + j]; memcpy(o, t, 64); }
+// Without a vertex shader the clip planes lie in the world. The shaders have positions as the eye sees them, so the planes go there.
+static void planes_to_view(float (*p)[4]) {
+    const float *v = st.x[2]; float c[9] = {v[5] * v[10] - v[6] * v[9], v[2] * v[9] - v[1] * v[10], v[1] * v[6] - v[2] * v[5], v[6] * v[8] - v[4] * v[10], v[0] * v[10] - v[2] * v[8], v[2] * v[4] - v[0] * v[6], v[4] * v[9] - v[5] * v[8], v[1] * v[8] - v[0] * v[9], v[0] * v[5] - v[1] * v[4]};
+    float det = v[0] * c[0] + v[1] * c[3] + v[2] * c[6]; if (det == 0) return;
+    for (int k = 0; k < 6; k++) { float q[3]; for (int i = 0; i < 3; i++) q[i] = (c[3 * i] * p[k][0] + c[3 * i + 1] * p[k][1] + c[3 * i + 2] * p[k][2]) / det; p[k][3] -= v[12] * q[0] + v[13] * q[1] + v[14] * q[2]; memcpy(p[k], q, 12); }
+}
 static int fixed_uniforms(FVUni &f, const FVKey &k) {
     float *view = st.x[2]; for (int j = 0; j <= k.blend; j++) mul(st.x[256 + j], view, f.wv[j]); memcpy(f.proj, st.x[3], 64);
     float *m = f.wv[0], c[9] = {m[5] * m[10] - m[6] * m[9], m[6] * m[8] - m[4] * m[10], m[4] * m[9] - m[5] * m[8], m[2] * m[9] - m[1] * m[10], m[0] * m[10] - m[2] * m[8], m[1] * m[8] - m[0] * m[9], m[1] * m[6] - m[2] * m[5], m[2] * m[4] - m[0] * m[6], m[0] * m[5] - m[1] * m[4]};
@@ -249,9 +292,12 @@ static u32 draw(const Draw &d) {
     // ---- textures first: sending them may start a new pass
     u32 want = ps ? ps->si.samplers : 0; if (!ps) for (int j = 0; j < 8 && st.tss[j][1] > 1; j++) want |= 1 << j;
     for (int j = 0; j < 16; j++) if (want >> j & 1 && st.tex[j]) { Texture *t = as<Texture>(st.tex[j]); make_mtl(t); upload(t); }
+    u32 vwant = vs ? vs->si.samplers & 15 : 0; for (int j = 0; j < 4; j++) if (vwant >> j & 1 && st.tex[17 + j]) { Texture *t = as<Texture>(st.tex[17 + j]); make_mtl(t); upload(t); t->used = serial; }
     for (int j = 0; j < 16; j++) if (want >> j & 1 && st.tex[j]) { Texture *t = as<Texture>(st.tex[j]); if (t == surf_tex(rt0) && !t->ms) { if (!logged("feedback")) logf_("[d3d] a texture is drawn into while read"); } if (t->rt && enc && t->used == serial && t != surf_tex(rt0)) {} t->used = serial; }
-    begin_pass(); draws++;
-    if (drive_log) { Texture *t = surf_tex(rt0); fprintf(drive_log, "%4d rt %dx%d f%u%s prim %u n %u %s vs %x ps %x z%u/%u/%u at%u/%u/%u ab%u %u>%u cw%x cull%u fog%u st%u sc%u vp %u,%u %ux%u z%g-%g decl", draws, t->w, t->h, t->format, rt0 == back ? "B" : "", d.prim, d.count, d.vb ? "up" : "", st.vs, st.ps, RS(ZENABLE), RS(ZWRITE), RS(ZFUNC), RS(ALPHATEST), RS(ALPHAFUNC), RS(ALPHAREF), RS(ALPHABLEND), RS(SRCBLEND), RS(DESTBLEND), RS(COLORWRITE), RS(CULLMODE), RS(FOGENABLE), RS(STENCIL), RS(SCISSOR), st.view[0], st.view[1], st.view[2], st.view[3], F(st.view[4]), F(st.view[5])); for (auto &e : dc->e) fprintf(drive_log, " %d.%d:%d", e.usage, e.index, e.type); for (int j = 0; j < 16; j++) if (want >> j & 1) { Texture *x = st.tex[j] ? as<Texture>(st.tex[j]) : nullptr; if (x) fprintf(drive_log, " t%d %dx%d/%d f%x%s", j, x->w, x->h, x->levels, x->format, x->rt ? "RT" : ""); else fprintf(drive_log, " t%d none", j); } if (!ps) for (int j = 0; j < 8 && st.tss[j][1] > 1; j++) fprintf(drive_log, " s%d c%u(%x,%x) a%u(%x,%x) tc%x tt%x", j, st.tss[j][1], st.tss[j][2], st.tss[j][3], st.tss[j][4], st.tss[j][5], st.tss[j][6], st.tss[j][11], st.tss[j][24]); fprintf(drive_log, " tf%08x\n", RS(TFACTOR)); static u32 seenv; if (vs && st.vs != seenv) { seenv = st.vs; for (int j = 0; j < vs->si.nconst && j < 40; j++) fprintf(drive_log, "      c%d %g %g %g %g\n", j, st.vc[j][0], st.vc[j][1], st.vc[j][2], st.vc[j][3]); for (int j = 0; ps && j < ps->si.nconst; j++) fprintf(drive_log, "      pc%d %g %g %g %g\n", j, st.pc[j][0], st.pc[j][1], st.pc[j][2], st.pc[j][3]); Buffer *q = as<Buffer>(st.stream[0].buf); if (q) for (int v = 0; v < 3; v++) { u32 a = q->mem + st.stream[0].off + (d.base + v) * st.stream[0].stride; fprintf(drive_log, "      v"); for (u32 o = 0; o < st.stream[0].stride; o += 4) fprintf(drive_log, " %g", F(r32(a + o))); fprintf(drive_log, "\n"); } } }
+    static vector<const void *> reads; reads.clear(); auto look = [&](int j) { Texture *t = st.tex[j] ? as<Texture>(st.tex[j]) : nullptr; if (t && (t->rt || t->ds)) reads.push_back(t); };
+    for (int j = 0; j < 16; j++) if (want >> j & 1) look(j); for (int j = 0; j < 4; j++) if (vwant >> j & 1) look(17 + j);
+    begin_pass(reads); draws++;
+    if (drive_log) { Texture *t = surf_tex(rt0); fprintf(drive_log, "%4d rt %dx%d f%u%s rt=%x s%d ds=%x/%d prim %u n %u %s vs %x ps %x z%u/%u/%u at%u/%u/%u ab%u %u>%u cw%x cull%u fog%u st%u sc%u vp %u,%u %ux%u z%g-%g decl", draws, t->w, t->h, t->format, rt0 == back ? "B" : "", rt0, t->samples, ds0, ds0 ? surf_tex(ds0)->samples : 0, d.prim, d.count, d.vb ? "up" : "", st.vs, st.ps, RS(ZENABLE), RS(ZWRITE), RS(ZFUNC), RS(ALPHATEST), RS(ALPHAFUNC), RS(ALPHAREF), RS(ALPHABLEND), RS(SRCBLEND), RS(DESTBLEND), RS(COLORWRITE), RS(CULLMODE), RS(FOGENABLE), RS(STENCIL), RS(SCISSOR), st.view[0], st.view[1], st.view[2], st.view[3], F(st.view[4]), F(st.view[5])); for (auto &e : dc->e) fprintf(drive_log, " %d.%d:%d", e.usage, e.index, e.type); for (int j = 0; j < 16; j++) if (want >> j & 1) { Texture *x = st.tex[j] ? as<Texture>(st.tex[j]) : nullptr; if (x) fprintf(drive_log, " t%d=%x %dx%d/%d f%x%s", j, st.tex[j], x->w, x->h, x->levels, x->format, x->rt ? "RT" : ""); else fprintf(drive_log, " t%d none", j); } if (!ps) for (int j = 0; j < 8 && st.tss[j][1] > 1; j++) fprintf(drive_log, " s%d c%u(%x,%x) a%u(%x,%x) tc%x tt%x", j, st.tss[j][1], st.tss[j][2], st.tss[j][3], st.tss[j][4], st.tss[j][5], st.tss[j][6], st.tss[j][11], st.tss[j][24]); fprintf(drive_log, " tf%08x\n", RS(TFACTOR)); static u32 seenv; if (vs && st.vs != seenv) { seenv = st.vs; for (int j = 0; j < vs->si.nconst && j < 40; j++) fprintf(drive_log, "      c%d %g %g %g %g\n", j, st.vc[j][0], st.vc[j][1], st.vc[j][2], st.vc[j][3]); for (int j = 0; ps && j < ps->si.nconst; j++) fprintf(drive_log, "      pc%d %g %g %g %g\n", j, st.pc[j][0], st.pc[j][1], st.pc[j][2], st.pc[j][3]); Buffer *q = as<Buffer>(st.stream[0].buf); if (q) for (int v = 0; v < 3; v++) { u32 a = q->mem + st.stream[0].off + (d.base + v) * st.stream[0].stride; fprintf(drive_log, "      v"); for (u32 o = 0; o < st.stream[0].stride; o += 4) fprintf(drive_log, " %g", F(r32(a + o))); fprintf(drive_log, "\n"); } } }
     // ---- functions
     PipeKey pk; memset(&pk, 0, sizeof pk); id<MTLFunction> fv, fp; FVKey k; memset(&k, 0, sizeof k);
     auto add = [&](int reg, const Elem *e) { Elem z = {15, 0, 3, 255, 0, 0}; pk.at[pk.nat] = e ? *e : z; pk.at[pk.nat].usage = pk.at[pk.nat].index = 0; pk.reg[pk.nat++] = reg; if (e) pk.strides[e->stream] = d.vb ? d.stride : st.stream[e->stream].stride; };
@@ -311,12 +357,13 @@ static u32 draw(const Draw &d) {
     // ---- constants
     id<MTLBuffer> b; NSUInteger off;
     if (vs && vs->si.nconst) { u8 *p = ring_get(vs->si.nconst * 16, &b, &off); memcpy(p, st.vc, vs->si.nconst * 16); if (vs->si.relative) for (auto &f : vs->si.defs) memcpy(p + 16 * f.reg, f.v, 16); [enc setVertexBuffer:b offset:off atIndex:0]; }
-    { VUni u; u.half[0] = 1.f / vw[2]; u.half[1] = -1.f / vw[3]; u.half[2] = rsf(DEPTHBIAS); u.half[3] = 0; memcpy(u.plane, st.plane, sizeof u.plane); memcpy(u.i, st.vi, sizeof u.i); u.b = 0; for (int j = 0; j < 16; j++) u.b |= (st.vb[j] != 0) << j;
+    { VUni u; u.half[0] = 1.f / vw[2]; u.half[1] = -1.f / vw[3]; u.half[2] = rsf(DEPTHBIAS); u.half[3] = 0; memcpy(u.plane, st.plane, sizeof u.plane); if (!vs && planes) planes_to_view(u.plane); memcpy(u.i, st.vi, sizeof u.i); u.b = 0; for (int j = 0; j < 16; j++) u.b |= (st.vb[j] != 0) << j;
       float s = rsf(FOGSTART), e = rsf(FOGEND); u.fog[0] = e; u.fog[1] = e == s ? 1 : 1 / (e - s); u.fog[2] = rsf(FOGDENSITY); u.psize[0] = rsf(PSIZE_); u.psize[1] = rsf(PSIZEMIN); u.psize[2] = std::min(rsf(PSIZEMAX), 256.f); [enc setVertexBytes:&u length:sizeof u atIndex:1]; }
     if (!vs) { FVUni f; memset(&f, 0, sizeof f); fixed_uniforms(f, k); u8 *p = ring_get(sizeof f, &b, &off); memcpy(p, &f, sizeof f); [enc setVertexBuffer:b offset:off atIndex:2]; }
     if (ps && ps->si.nconst) { u32 n = std::min(ps->si.nconst, 224) * 16; if (n <= 4096) [enc setFragmentBytes:st.pc length:n atIndex:0]; }
     { PUni u; memset(&u, 0, sizeof u); color4(RS(FOGCOLOR), u.fogcolor); float s = rsf(FOGSTART), e = rsf(FOGEND); u.fog[0] = e; u.fog[1] = e == s ? 1 : 1 / (e - s); u.fog[2] = rsf(FOGDENSITY); u.ref[0] = RS(ALPHAREF) & 255; color4(RS(TFACTOR), u.factor); for (int j = 0; j < 8; j++) { u.bump[j][0] = F(st.tss[j][7]); u.bump[j][1] = F(st.tss[j][8]); u.bump[j][2] = F(st.tss[j][9]); u.bump[j][3] = F(st.tss[j][10]); u.lum[j][0] = F(st.tss[j][22]); u.lum[j][1] = F(st.tss[j][23]); } memcpy(u.i, st.pi, sizeof u.i); for (int j = 0; j < 16; j++) u.b |= (st.pb[j] != 0) << j; [enc setFragmentBytes:&u length:sizeof u atIndex:1]; }
-    for (int j = 0; j < 16; j++) if (want >> j & 1) { int ty = ps && ps->si.type[j] ? ps->si.type[j] : q.tex[j] ? q.tex[j] : 2; Texture *t = st.tex[j] ? as<Texture>(st.tex[j]) : nullptr; [enc setFragmentTexture:t && tex_type(st.tex[j]) == ty && t->view ? t->view : blank(ty) atIndex:j]; [enc setFragmentSamplerState:sampler(j) atIndex:j]; }
+    for (int j = 0; j < 16; j++) if (want >> j & 1) { int ty = ps && ps->si.type[j] ? ps->si.type[j] : q.tex[j] ? q.tex[j] : 2; Texture *t = st.tex[j] ? as<Texture>(st.tex[j]) : nullptr; [enc setFragmentTexture:t && tex_type(st.tex[j]) == ty && t->view ? seen_as(t, j) : blank(ty) atIndex:j]; [enc setFragmentSamplerState:sampler(j) atIndex:j]; }
+    for (int j = 0; j < 4; j++) if (vwant >> j & 1) { int ty = vs->si.type[j]; Texture *t = st.tex[17 + j] ? as<Texture>(st.tex[17 + j]) : nullptr; [enc setVertexTexture:t && tex_type(st.tex[17 + j]) == ty && t->view ? seen_as(t, 17 + j) : blank(ty) atIndex:j]; [enc setVertexSamplerState:sampler(17 + j) atIndex:j]; }
     // ---- vertices
     static id<MTLBuffer> zero; if (!zero) zero = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared]; bool miss = false; u32 seen = 0;
     for (u32 j = 0; j < pk.nat; j++) { if (pk.at[j].method == 255) { miss = true; continue; } int s = pk.at[j].stream; if (seen >> s & 1) continue; seen |= 1 << s; if (d.vb) { [enc setVertexBuffer:d.vb offset:d.voff atIndex:8 + s]; continue; } Buffer *v = as<Buffer>(st.stream[s].buf); if (!v) { [enc setVertexBuffer:zero offset:0 atIndex:8 + s]; continue; } [enc setVertexBuffer:buffer(v) offset:st.stream[s].off atIndex:8 + s]; }
@@ -344,10 +391,10 @@ static id<MTLRenderPipelineState> small_pipe(const char *fn, MTLPixelFormat f, i
     char k[96]; snprintf(k, sizeof k, "%s %d %d %d %d", fn, (int)f, samples, ds, mask); auto &p = m[k]; if (p) return p; MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new]; d.vertexFunction = [lib newFunctionWithName:@"bv"]; d.fragmentFunction = [lib newFunctionWithName:@(fn)]; d.colorAttachments[0].pixelFormat = f; d.colorAttachments[0].writeMask = mask ? MTLColorWriteMaskAll : MTLColorWriteMaskNone; d.rasterSampleCount = samples; if (ds) d.depthAttachmentPixelFormat = d.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8; NSError *e = nil; p = [dev newRenderPipelineStateWithDescriptor:d error:&e]; if (!p) fatal("%s", e.localizedDescription.UTF8String); return p;
 }
 static id<MTLSamplerState> plain(bool linear) { static id<MTLSamplerState> s[2]; if (!s[linear]) { MTLSamplerDescriptor *d = [MTLSamplerDescriptor new]; d.minFilter = d.magFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest; s[linear] = [dev newSamplerStateWithDescriptor:d]; } return s[linear]; }
-METHOD(d_Clear) {                                            // this, n, rects, flags, color, z, stencil
+METHOD(d_Clear) { if (drive_log) fprintf(drive_log, "CLEAR rt=%x fl %u col %x z %g rects %u vp %u,%u %ux%u\n", rt0, a[3], a[4], F(a[5]), a[1], st.view[0], st.view[1], st.view[2], st.view[3]);                                          // this, n, rects, flags, color, z, stencil
     u32 fl = a[3]; Texture *rt = surf_tex(rt0); if (!rt) return INVALIDCALL; Surface *rs_ = as<Surface>(rt0); int W = std::max(1, rt->w >> rs_->level), H = std::max(1, rt->h >> rs_->level); if (!ds0) fl &= 1; float col[4]; color4(a[4], col); u32 *v = st.view;
     bool all = !a[1] && !v[0] && !v[1] && (int)v[2] >= W && (int)v[3] >= H; if (RS(SCISSOR) && (st.scissor[0] > 0 || st.scissor[1] > 0 || st.scissor[2] < W || st.scissor[3] < H)) all = false;
-    if (all && !(enc && pass.rt == rt0 && pass.ds == ds0 && (fl & 1) == 0 && 0)) { end_pass(); if (fl & 1) { clr.c = true; clr.r = col[0]; clr.g = col[1]; clr.b = col[2]; clr.a = col[3]; } if (fl & 2) { clr.d = true; clr.z = F(a[5]); } if (fl & 4) { clr.s = true; clr.st = a[6] & 255; } begin_pass(); return OK; }
+    if (all) { end_pass(); if (fl & 1) { clr.c = true; clr.r = col[0]; clr.g = col[1]; clr.b = col[2]; clr.a = col[3]; } if (fl & 2) { clr.d = true; clr.z = F(a[5]); } if (fl & 4) { clr.s = true; clr.st = a[6] & 255; } begin_pass(); return OK; }
     begin_pass(); Texture *ds = surf_tex(ds0); [enc setRenderPipelineState:small_pipe("bc", rt->f->mtl, rt->samples, ds, fl & 1)]; [enc setCullMode:MTLCullModeNone]; [enc setTriangleFillMode:MTLTriangleFillModeFill]; [enc setDepthBias:0 slopeScale:0 clamp:0]; [enc setViewport:(MTLViewport){0, 0, (double)W, (double)H, 0, 1}]; [enc setFragmentBytes:col length:16 atIndex:0];
     static id<MTLDepthStencilState> zs[4]; int zi = (fl & 2 ? 1 : 0) | (fl & 4 ? 2 : 0); if (!zs[zi]) { MTLDepthStencilDescriptor *D = [MTLDepthStencilDescriptor new]; D.depthCompareFunction = MTLCompareFunctionAlways; D.depthWriteEnabled = zi & 1; if (zi & 2) { MTLStencilDescriptor *S = [MTLStencilDescriptor new]; S.depthStencilPassOperation = MTLStencilOperationReplace; D.frontFaceStencil = D.backFaceStencil = S; } zs[zi] = [dev newDepthStencilStateWithDescriptor:D]; } [enc setDepthStencilState:zs[zi]]; [enc setStencilReferenceValue:a[6] & 255];
     for (u32 k = 0; k < (a[1] ? a[1] : 1); k++) { i32 l = v[0], t = v[1], r = v[0] + v[2], b = v[1] + v[3]; if (a[1]) { const i32 *q = (i32 *)P(a[2] + 16 * k); l = std::max(l, q[0]); t = std::max(t, q[1]); r = std::min(r, q[2]); b = std::min(b, q[3]); } if (RS(SCISSOR)) { l = std::max(l, st.scissor[0]); t = std::max(t, st.scissor[1]); r = std::min(r, st.scissor[2]); b = std::min(b, st.scissor[3]); } l = std::max(l, 0); t = std::max(t, 0); r = std::min(r, W); b = std::min(b, H); if (r <= l || b <= t) continue; [enc setScissorRect:(MTLScissorRect){(NSUInteger)l, (NSUInteger)t, (NSUInteger)(r - l), (NSUInteger)(b - t)}]; float q[12] = {-1, 1, 1, -1, 0, 0, 1, 1, F(a[5])}; [enc setVertexBytes:q length:48 atIndex:0]; [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4]; }
@@ -441,8 +488,10 @@ static u32 last_error_once(const char *w) { if (!logged(w)) logf_("[d3d] %s is n
 METHOD(d_TestCoop) { return OK; }
 METHOD(d_TexMem) { return 512u << 20; }
 METHOD(d_GetD3D) { w32(a[1], d3d_guest); addref(d3d_guest); return OK; }
+bool d3d_sm3;                                                // shader model 3 is offered only to an add-on: the games choose their looks by it
 static void caps(u32 p) {
     memset(P(p), 0, 304); u32 v[] = {1, 0, 0x20000, 0x60020000, 0x3a0, 0x8000000f, 1, 0x1bbef0, 0x20ff2, 0xf732191, 0xff, 0x3fff, 0x3fff, 0xff, 0x84208, 0x1ec45, 0x7030700, 0x7030700, 0x7030700, 0x3f, 0x3f, 0x1f, 4096, 4096, 512, 8192, 4096, 16, FB(1e10f), FB(-1e8f), FB(-1e8f), FB(1e8f), FB(1e8f), 0, 0x1ff, 0x100008, 0x3feffff, 8, 8, 0x13b, 8, 6, 4, 0, FB(256.f), 0xffffff, 0xffffff, 16, 255, 0xfffe0200, 256, 0xffff0200, FB(8.f), 0x11, 0, 0, 0, 0, 1, 0x33f, 1, 0x3000300, 0, 0, 12, 1, 0, 0, 12, 0, 96, 0, 65535, 0, 0, 0};
+    if (d3d_sm3) { v[49] = 0xfffe0300; v[51] = 0xffff0300; static const u32 w[] = {1, 24, 32, 4, 0x1f, 24, 32, 4, 512, 0x3030300, 65535, 65535, 32768, 32768}; memcpy(v + 62, w, sizeof w); }
     memcpy(P(p), v, sizeof v);
 }
 METHOD(d_GetCaps) { caps(a[1]); return OK; }
@@ -487,7 +536,7 @@ METHOD(d_Present) {
     CAMetalLayer *l = (__bridge CAMetalLayer *)mac_layer(); Texture *t = surf_tex(back); __block id<CAMetalDrawable> dr = nil;
     @autoreleasepool {
         static int sync = -1; int want = pp[13] != 0x80000000; if (env("CIV_NOSYNC")) want = 0; if (want != sync) { sync = want; l.displaySyncEnabled = want; }
-        UNLOCKED(dispatch_semaphore_wait(frames, DISPATCH_TIME_FOREVER); if (!mac_seen()) usleep(12000); else if (l.drawableSize.width > 0) dr = [l nextDrawable]);      // hidden: the game goes on, without waiting for a picture
+        UNLOCKED(dispatch_semaphore_wait(frames, DISPATCH_TIME_FOREVER); if (!mac_seen()) { static bool b = env("CIV_BENCH") != nullptr; if (!b) usleep(12000); } else if (l.drawableSize.width > 0) dr = [l nextDrawable]);      // hidden: the game goes on, without waiting for a picture
         if (dr) {
             MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor]; p.colorAttachments[0].texture = dr.texture; p.colorAttachments[0].loadAction = MTLLoadActionClear; p.colorAttachments[0].storeAction = MTLStoreActionStore; id<MTLRenderCommandEncoder> e = [command() renderCommandEncoderWithDescriptor:p]; double x, y, w, h; mac_picture(&x, &y, &w, &h); float q[12] = {(float)(x * 2 - 1), (float)(1 - y * 2), (float)((x + w) * 2 - 1), (float)(1 - (y + h) * 2), 0, 0, 1, 1};
             [e setRenderPipelineState:small_pipe("bo", dr.texture.pixelFormat, 1, false, 1)]; [e setVertexBytes:q length:48 atIndex:0]; [e setFragmentTexture:t->mtl atIndex:0]; double k = dr.texture.width * w / t->w; [e setFragmentSamplerState:plain(k != floor(k)) atIndex:0]; [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4]; [e endEncoding]; [cmd presentDrawable:dr];
@@ -514,7 +563,7 @@ METHOD(d_UpdateSurface) { Surface *s = as<Surface>(a[1]), *d = as<Surface>(a[3])
 METHOD(d_UpdateTexture) { Texture *s = as<Texture>(a[1]), *d = as<Texture>(a[2]); int sk = 0; while (sk < s->levels - 1 && s->at(0, sk).w > d->w) sk++; for (int f = 0; f < d->faces; f++) for (int l = 0; l < d->levels && l + sk < s->levels; l++) if (s->kind == KVOLUME) { memcpy(M + level_mem(d, f, l), M + level_mem(s, f, l + sk), d->at(f, l).slice * d->at(f, l).d); dirty(d, f, l); } else cpu_copy(s, f, l + sk, nullptr, d, f, l, 0, 0); return OK; }
 METHOD(d_GetRTData) { Surface *s = as<Surface>(a[1]), *d = as<Surface>(a[2]); u32 m = level_mem(d->t, d->face, d->level); if (s->t->format == d->t->format || (s->t->f->mtl == d->t->f->mtl && s->t->f->conv == d->t->f->conv)) readback(s->t, s->face, s->level, m); else return last_error_once("GetRenderTargetData between formats"); dirty(d->t, d->face, d->level); return OK; }
 METHOD(d_GetFront) { Surface *d = as<Surface>(a[2]); Texture *s = surf_tex(back); if (d->t->w < s->w || d->t->h < s->h) return INVALIDCALL; u32 t = galloc(4 * s->w * s->h + 16), m = level_mem(d->t, 0, 0); readback(s, 0, 0, t); for (int y = 0; y < s->h; y++) memcpy(M + m + d->t->at(0, 0).row * y, M + t + 4 * s->w * y, 4 * s->w); gfree(t); return OK; }
-METHOD(d_StretchRect) {
+METHOD(d_StretchRect) { if (drive_log) { Surface *s = as<Surface>(a[1]), *d = as<Surface>(a[3]); fprintf(drive_log, "STRETCH %x(%x s%d) -> %x(%x)\n", a[1], s ? s->t->guest : 0, s ? s->t->samples : 0, a[3], d ? d->t->guest : 0); }
     Surface *s = as<Surface>(a[1]), *d = as<Surface>(a[3]); if (!s || !d) return INVALIDCALL; if (s->t->ds || d->t->ds) return OK; if (clr.c || clr.d || clr.s) begin_pass(); end_pass(); make_mtl(s->t); make_mtl(d->t); upload(s->t); upload(d->t); Level &x = s->t->at(s->face, s->level), &y = d->t->at(d->face, d->level); i32 A[4] = {0, 0, x.w, x.h}, B[4] = {0, 0, y.w, y.h}; if (a[2]) memcpy(A, P(a[2]), 16); if (a[4]) memcpy(B, P(a[4]), 16);
     if (A[2] - A[0] == B[2] - B[0] && A[3] - A[1] == B[3] - B[1] && s->t->f->mtl == d->t->f->mtl && !d->t->ms) { id<MTLBlitCommandEncoder> e = [command() blitCommandEncoder]; [e copyFromTexture:s->t->mtl sourceSlice:s->face sourceLevel:s->level sourceOrigin:MTLOriginMake(A[0], A[1], 0) sourceSize:MTLSizeMake(A[2] - A[0], A[3] - A[1], 1) toTexture:d->t->mtl destinationSlice:d->face destinationLevel:d->level destinationOrigin:MTLOriginMake(B[0], B[1], 0)]; [e endEncoding]; s->t->used = d->t->used = serial; }
     else if (d->t->rt) copy_scaled(s->t->mtl, s->face, s->level, x.w, x.h, A, d->t, d->face, d->level, B, a[5] == 2); else return last_error_once("StretchRect onto a plain surface"); return OK;

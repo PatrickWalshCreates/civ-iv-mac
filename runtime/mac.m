@@ -9,6 +9,17 @@ int scan_of(int vk);
 static NSWindow *win; static NSView *view; static CAMetalLayer *layer;
 static int gw = 1024, gh = 768; static bool full = true, shown_, hidden_cursor; static NSCursor *cursor; static volatile bool seen; static id busy;
 bool mac_seen(void) { return seen; }
+// A PNG, BMP or the like in memory as 32-bit BGRA. With o NULL: only its size.
+bool mac_image(const unsigned char *d, unsigned n, unsigned *w, unsigned *h, unsigned char *o, unsigned stride, unsigned size) {
+    @autoreleasepool {
+        NSBitmapImageRep *r = d && n ? [NSBitmapImageRep imageRepWithData:[NSData dataWithBytes:d length:n]] : nil; CGImageRef i = r.CGImage; if (!i) return false;
+        *w = (unsigned)CGImageGetWidth(i); *h = (unsigned)CGImageGetHeight(i); if (!o) return true;
+        if (stride < *w * 4ull || (unsigned long long)stride * *h > size) return false;
+        CGColorSpaceRef s = CGImageGetColorSpace(i), own = s && CGColorSpaceGetModel(s) == kCGColorSpaceModelRGB ? CGColorSpaceRetain(s) : CGColorSpaceCreateDeviceRGB();     // its numbers as they are
+        memset(o, 0, (size_t)stride * *h); CGContextRef x = CGBitmapContextCreate(o, *w, *h, 8, stride, own, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little); CGColorSpaceRelease(own); if (!x) return false;
+        CGContextDrawImage(x, CGRectMake(0, 0, *w, *h), i); CGContextRelease(x); return true;
+    }
+}
 static void on_main(void (^b)(void)) { if (NSThread.isMainThread) b(); else dispatch_async(dispatch_get_main_queue(), b); }
 static double notch;               // full screen: the picture starts below the camera
 void mac_screen(int *w, int *h) {                            // CIV_SCREEN=WxH, else the display in points, without the camera's strip

@@ -12,6 +12,7 @@ programs for your Mac, on your Mac. No emulator, no Rosetta, and no game files i
 - Saves, scenarios and the mods that come with the games
 - A Mods page for each game: drop in a zip, 7z, rar or folder, and choose what to play. A mod that brings its own game library is
   built in for you
+- Graphics add-ons go in the same way: a download with a `d3d9.dll` in it, one for each game, with a switch to turn it on and off
 - The launcher finds new versions, installs them when you say so, and builds your games again. Saves and mods stay
 - Your saves are ordinary Civ IV saves, in a folder that the launcher opens for you
 
@@ -32,6 +33,11 @@ More menu (…) opens with Show Saves and Settings.
 In Realism Invictus the computer has played nearly 300 turns, but nobody has played it through. Few other added mods have been tried. A mod that patches
 the program file itself can't do that here: those patches are left out, and the rest of the mod runs. Each game has about 3 GB of memory
 for itself, as a 32-bit Windows game does. Large mods can take a few minutes to load.
+
+Graphics add-ons are translated like the game itself. One has been tried:
+[GraphicsUpgrade](https://github.com/deliverator23/Civ4BTS-GraphicsUpgrade) 1.0.6 for Beyond the Sword. Its water, shadows and lighting work;
+the parts that patch the program file are left out. Another add-on may need something of Windows that isn't here yet. If the game stops
+with one, the launcher offers to turn it off.
 
 ## Building it
 

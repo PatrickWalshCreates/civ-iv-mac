@@ -83,7 +83,8 @@ static void track(const Msg *m) {
     if (m->msg == 0x207) keys_msg[4] |= 0x80; if (m->msg == 0x208) keys_msg[4] &= 1;
 }
 volatile bool quit_soon;
-static bool take_msg(u32 out, u32 hwnd, u32 lo, u32 hi, bool remove) {
+static u32 msg_hook;                                       // WH_GETMESSAGE, one is enough so far
+static bool take_raw(u32 out, u32 hwnd, u32 lo, u32 hi, bool remove) {
     if (quit_soon) { logf_("[exit] from the Mac side"); mac_quit(0); }
     pthread_mutex_lock(&qm);
     for (u32 k = qr; k != qw; k++) {
@@ -100,6 +101,16 @@ static bool take_msg(u32 out, u32 hwnd, u32 lo, u32 hi, bool remove) {
     u32 p = paint_win();
     if (p && (!hwnd || hwnd == p) && ((!lo && !hi) || (lo <= 15 && hi >= 15))) { memset(P(out), 0, 28); w32(out, p); w32(out + 4, 15); w32(out + 16, ticks()); return true; }
     return false;
+}
+static bool take_msg(u32 out, u32 hwnd, u32 lo, u32 hi, bool remove) { bool r = take_raw(out, hwnd, lo, hi, remove); if (r && msg_hook) guest_call(msg_hook, 3, 0, remove, out); return r; }
+API(user32, SetWindowsHookExW, 4) { if (a[0] != 3 || msg_hook) { logf_("[user] hook %d is not there", a[0]); return 0; } msg_hook = a[1]; return 0x7e01; }
+API(user32, UnhookWindowsHookEx, 1) { if (a[0] == 0x7e01) msg_hook = 0; return 1; }
+API(user32, CallNextHookEx, 4) { return 0; }
+API(user32, VkKeyScanW, 1) {                               // as on a US keyboard
+    u32 w = a[0] & 0xffff; if (w >= 'a' && w <= 'z') return w - 32; if (w >= 'A' && w <= 'Z') return w | 0x100; if (w >= '0' && w <= '9') return w; if (w == ' ') return 0x20;
+    static const char p[] = "`-=[]\\;',./", s[] = "~_+{}|:\"<>?", d[] = ")!@#$%^&*("; static const u8 v[] = {0xc0, 0xbd, 0xbb, 0xdb, 0xdd, 0xdc, 0xba, 0xde, 0xbc, 0xbe, 0xbf}; const char *q;
+    if (w < 128 && w) { if ((q = strchr(p, w))) return v[q - p]; if ((q = strchr(s, w))) return v[q - s] | 0x100; if ((q = strchr(d, w))) return '0' + (u32)(q - d) | 0x100; }
+    return 0xffff;
 }
 API(user32, PeekMessageA, 5) { return take_msg(a[0], a[1], a[2], a[3], a[4] & 1); }
 API(user32, PeekMessageW, 5) { return take_msg(a[0], a[1], a[2], a[3], a[4] & 1); }

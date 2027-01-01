@@ -102,7 +102,20 @@ def unpack(data, files, base, span):
 
 
 # ---------------------------------------------------------------- what makes up a game
-left_out = set()            # mods' libraries that can't be translated
+ADDON = 0x19000000          # where a graphics add-on goes
+left_out = set()            # mods' libraries and add-ons that can't be translated
+
+
+def addon_of(folder):
+    """A graphics add-on: a d3d9.dll next to the program, as Windows would find it. It works between the game and our Direct3D."""
+    return next(iter(sorted(folder.glob('[Dd]3[Dd]9.[Dd][Ll][Ll]'))), None)
+
+
+def addon_fits(path):
+    d = path.read_bytes()
+    at = int.from_bytes(d[60:64], 'little')
+    if d[:2] != b'MZ' or d[at:at + 6] != b'PE\0\0\x4c\x01' or int.from_bytes(d[at + 80:at + 84], 'little') > 0x1000000:       # 32-bit, and room up to the next library
+        raise Problem('“%s” is not a library for these games.' % path.name)
 
 
 def modules_of(files, game):
@@ -121,6 +134,9 @@ def modules_of(files, game):
     # what the games' Python loads when a mod's scripts ask for it; Beyond the Sword uses those of Warlords
     system = ('Warlords/' if sub else '') + 'Assets/Python/System/'
     found += [('_socket.pyd', system + '_socket.pyd', 0x1f000000), ('unicodedata.pyd', system + 'unicodedata.pyd', 0x1f100000)]
+    addon = addon_of(here / sub)
+    if addon and addon not in left_out:
+        found.append(('d3d9.dll', sub + addon.name, ADDON))
     for _, file, _ in found:
         if not (here / file).is_file():
             raise Problem('“%s” is missing from the unpacked installer. Build again from the installer.' % Path(file).name)
@@ -134,6 +150,12 @@ def mod_marks(files, game):
     return ''.join('%s\t%s\t%s\n' % (hashlib.sha256(p.read_bytes()).hexdigest(), 'yes' if fine else 'no', p.parent.parent.name) for p, fine in sorted(rows))
 
 
+def addon_mark(files, game):
+    """The same for the add-on: its fingerprint and whether it is in the game. The runtime loads only the file that was translated."""
+    path = addon_of(files / game[2] / game[3])
+    return '%s\t%s\n' % (hashlib.sha256(path.read_bytes()).hexdigest(), 'no' if path in left_out else 'yes') if path else ''
+
+
 def table_source(files, game, names, header):
     root = files / game[2]
     rows = modules_of(files, game)
@@ -143,7 +165,7 @@ def table_source(files, game, names, header):
             seen.append(names[root / file, base])
     text = '#include "%s"\n' % header + ''.join('extern const u64 %s_table[];\n' % n for n in seen) + 'Module modules[] = {\n'
     quote = lambda s: s.replace('\\', '\\\\').replace('"', '\\"')
-    text = 'const char game_folder[] = "%s";\n' % game[2] + text
+    text = 'const char game_folder[] = "%s", addon_hash[] = "%s";\n' % (game[2], addon_mark(files, game).split('\t')[0]) + text
     return text + ''.join('    {"%s", "%s", 0x%x, %s_table},\n' % (quote(n.lower()), quote(f), b, names[root / f, b]) for n, f, b in rows) + '    {0}\n};\n'
 
 
@@ -170,6 +192,9 @@ def translate_all(files, games, translator, out, jobs, progress):
             done[0] += n
             progress(done[0] / total)
 
+    def leave_out(name):
+        left_out.update(p for (p, b), n in names.items() if n == name)     # the games themselves still work
+
     def assemble(source, size):
         run(['xcrun', 'clang', '-arch', 'arm64', '-mmacosx-version-min=15.0', '-c', source, '-o', str(source) + '.o'], 'Building the game failed.')
         source.unlink()
@@ -179,11 +204,13 @@ def translate_all(files, games, translator, out, jobs, progress):
     def translate(size, path, name, base):
         parts = min(16, max(1, size // 900_000))
         try:
+            if base == ADDON:
+                addon_fits(path)
             print(run([translator, path, name, hex(base), out / name, parts], 'Translating “%s” failed.' % path.name).strip(), flush=True)
         except Problem:
-            if stopping.is_set() or 'Mods' not in path.parts:
+            if stopping.is_set() or 'Mods' not in path.parts and base != ADDON:
                 raise
-            left_out.update(p for (p, b), n in names.items() if n == name)     # the games themselves still work
+            leave_out(name)
             step(2 * size)
             return name, []
         step(size)
@@ -195,7 +222,14 @@ def translate_all(files, games, translator, out, jobs, progress):
             for task in [translating.submit(translate, *w) for w in work]:
                 name, parts = task.result()
                 objects[name] = parts
-            objects = {n: [p.result() for p in parts] for n, parts in objects.items()}
+            extra = {names[p, b] for p, b in names if b == ADDON}
+            for name, parts in objects.items():
+                try:
+                    objects[name] = [p.result() for p in parts]
+                except Problem:
+                    if name not in extra:
+                        raise
+                    leave_out(name)
         except BaseException:
             stopping.set()
             raise
@@ -242,6 +276,7 @@ def make_app(resources, build, files, game, names, objects):
     shutil.copy(make_icon(resources, build, id_, files), contents / 'Resources/AppIcon.icns')
     shutil.copy(resources / 'build.txt', contents / 'Resources/build.txt')
     (contents / 'Resources/mods.txt').write_text(mod_marks(files, game), encoding='utf-8')
+    (contents / 'Resources/addon.txt').write_text(addon_mark(files, game), encoding='utf-8')
     for f in ('LICENSE.txt', 'NOTICE.txt'):
         shutil.copy(resources / f, contents / 'Resources')
     run(['codesign', '--force', '--sign', '-', new], 'Signing the app failed.')
@@ -287,8 +322,13 @@ def main(resources, installer, support):
         say(90, 'Putting the games together')
         with ThreadPoolExecutor(2) as pool:
             made = list(pool.map(lambda g: make_app(resources, build, source, g, names, objects), GAMES))
-        if left_out:
-            print('N The mod library of %s can’t be translated, so it won’t load. Everything else is ready.' % ', '.join(sorted({'“%s”' % p.parent.parent.name for p in left_out})), flush=True)
+        bad = sorted({'“%s”' % p.parent.parent.name for p in left_out if 'Mods' in p.parts})
+        notes = ['The mod library of %s can’t be translated, so it won’t load.' % ', '.join(bad)] if bad else []
+        for game in GAMES:
+            if addon_of(source / game[2] / game[3]) in left_out:
+                notes.append('The graphics add-on for %s can’t be translated, so the game starts without it.' % game[1])
+        if notes:
+            print('N', *notes, 'Everything else is ready.', flush=True)
         say(97, 'Finishing')
         if installer:
             keep_additions(files, source)
@@ -313,6 +353,33 @@ def keep_additions(old, new):
                 if not target.exists():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     item.rename(target)
+        keep_addon(old / root / sub, new / root / sub)
+
+
+def keep_addon(old, new):
+    """The graphics add-on, with the list the launcher keeps of it (Launcher/Addon.swift). Without a list: everything the installer doesn't bring."""
+    if not addon_of(old):
+        return
+    listed = old / '.addon/files.txt'
+    if not listed.is_file():
+        for item in old.iterdir():
+            if not (new / item.name).exists() and item.name != '.DS_Store':
+                item.rename(new / item.name)
+        return
+    (new / '.addon').mkdir(exist_ok=True)
+    for name in ('files.txt', 'off'):
+        if (old / '.addon' / name).is_file():
+            (old / '.addon' / name).rename(new / '.addon' / name)
+    for line in (new / '.addon/files.txt').read_text(encoding='utf-8').splitlines()[1:]:
+        source, target = old / line, new / line
+        if '..' in Path(line).parts or not source.is_file():
+            continue
+        if target.exists():
+            kept = new / '.addon/originals' / line
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            target.rename(kept)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(target)
 
 
 if __name__ == '__main__':

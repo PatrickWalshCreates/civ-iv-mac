@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Decoder for the 32-bit x86 code compilers emit: integer and x87. MMX, SSE and 3DNow! are recognised (length only): the
-// runtime's cpuid offers none of them to translated code. (Code written at run time may have MMX, see interp.cpp.)
+// Decoder for the 32-bit x86 code compilers emit: integer, x87, SSE and SSE2. MMX, 3DNow! and later ones are recognised
+// (length only): the runtime's cpuid offers none of them, nor SSE, to translated code; mods' libraries built with newer
+// compilers use SSE2 without asking. (Code written at run time may have MMX, see interp.cpp.)
 #pragma once
 #include <cstdint>
 #include <cstring>
@@ -26,6 +27,7 @@ struct Insn {
     Op op = BAD;
     uint8_t esc = 0, modrm = 0;                   // FPU: escape byte & 7, modrm
     uint8_t size = 4;                             // operand size
+    uint8_t sop = 0, pfx = 0, imm = 0;            // SIMD: second opcode byte (0: a later set), 0/0x66/0xf3/0xf2, immediate
     Operand o[3];
     uint8_t dispOff = 0, immOff = 0;              // offsets of 32-bit fields, for relocations
     uint32_t next() const { return addr + len; }
@@ -209,9 +211,10 @@ struct Decoder {
         }
         bool simd = (b >= 0x10 && b < 0x18) || (b >= 0x28 && b < 0x30) || (b >= 0x50 && b < 0x80) || b == 0xae || b == 0xc2 || b == 0xc3 ||
                     b == 0xc4 || b == 0xc5 || b == 0xc6 || b >= 0xd0;
+        if (b == 0x38 || b == 0x3a) { u8(); m(); i.o[0] = rm(16); if (b == 0x3a) u8(); i.op = SIMD; return; }
         if (!simd) return;
-        m(); i.o[0] = rm(8);
-        if (b >= 0x70 && b <= 0x73 || b == 0xc2 || (b >= 0xc4 && b <= 0xc6)) u8();
+        m(); i.o[0] = rm(8); i.sop = b; i.pfx = i.rep ? i.rep : o16 ? 0x66 : 0;
+        if (b >= 0x70 && b <= 0x73 || b == 0xc2 || (b >= 0xc4 && b <= 0xc6)) i.imm = u8();
         i.op = SIMD;
     }
 };

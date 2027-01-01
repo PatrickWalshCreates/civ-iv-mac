@@ -24,6 +24,8 @@ struct Title: Identifiable, Equatable {
     @Published var progress = 0.0
     @Published var step = ""
     @Published var problem: String? { didSet { if let problem { trace("problem: \(problem)") } } }
+    /// The game that stopped with its graphics add-on on.
+    @Published var suspect: Title?
     @Published private(set) var built: Set<String> = []
     @Published private(set) var outdated = false
     @Published private(set) var art: [String: SceneArt] = [:]
@@ -75,7 +77,7 @@ struct Title: Identifiable, Equatable {
     /// `installer`: either of GOG's two files. nil builds again from the files unpacked earlier, with the player's own mods.
     func build(from installer: URL?) {
         guard !busy || activity == .needsTools else { return }
-        problem = nil
+        problem = nil; suspect = nil
         if let open = Title.all.first(where: { running($0) != nil }) { problem = "Quit \(open.short) first, then build again."; return }
         let forced = ProcessInfo.processInfo.environment["CIV_TEST_NO_TOOLS"] != nil
         activity = .building; progress = 0; step = "Getting ready"
@@ -157,7 +159,7 @@ struct Title: Identifiable, Equatable {
 
     func play(_ title: Title, _ settings: Settings, mod: String? = nil) {
         guard !busy, built.contains(title.id) else { return }
-        problem = nil
+        problem = nil; suspect = nil
         if let open = running(title) { open.activate(); NSApp.terminate(nil); return }
         let p = Process()
         p.executableURL = title.program; p.arguments = mod.map { ["mod=\\" + $0] } ?? []
@@ -200,12 +202,14 @@ struct Title: Identifiable, Equatable {
         guard let title = Title.all.first(where: { $0.id == id }) else { problem = "The game stopped unexpectedly."; return }
         // The next start replaces game.log, so keep this one.
         let log = title.folder.appendingPathComponent("game.log"), kept = title.folder.appendingPathComponent("last-crash.log")
-        var reason: String?
+        var reason: String?, addon = false
         if let written = (try? log.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate, written >= began, let data = try? Data(contentsOf: log) {
             try? data.write(to: kept)
-            reason = String(decoding: data, as: UTF8.self).split(separator: "\n").first { $0.contains("[fatal] ") }?.components(separatedBy: "[fatal] ").last
+            let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+            reason = lines.first { $0.contains("[fatal] ") }?.components(separatedBy: "[fatal] ").last; addon = lines.contains { $0.hasSuffix("[addon] on") }
         }
-        problem = "\(title.short) stopped unexpectedly. The game’s last autosave is under Load Game, Saves, single, auto." + (reason.map { "\n\($0.prefix(200))" } ?? "")
+        suspect = addon ? title : nil
+        problem = "\(title.short) stopped unexpectedly. The game’s last autosave is under Load Game, Saves, single, auto." + (addon ? " Its graphics add-on was on: if this happens again, try without it." : "") + (reason.map { "\n\($0.prefix(200))" } ?? "")
     }
 
     func showLogs() { reveal(Self.support) }

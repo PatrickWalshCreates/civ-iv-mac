@@ -20,7 +20,9 @@ typedef struct Ctx {
     uint32_t in_call;      // 152
     uint32_t lasterr;      // 156
     uint32_t last_api;     // 160
-    uint32_t pad[7];
+    uint32_t mxcsr;        // 164
+    uint32_t pad[6];
+    uint8_t xmm[128];      // 192  xmm0-7 over a helper
     double fpstack[4096];
 } Ctx;
 #endif
@@ -35,3 +37,5 @@ typedef struct Ctx {
 #define CTX_SEG 88
 #define CTX_NZCV 96
 #define CTX_PF 104
+#define CTX_MXCSR 164
+#define CTX_XMM 192

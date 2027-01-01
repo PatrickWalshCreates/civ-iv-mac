@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Direct3D 9 shaders (vs 1.1-2.x, ps 1.1-2.x) and the fixed-function pipeline as Metal shading language.
+// Direct3D 9 shaders (vs 1.1-3.0, ps 1.1-3.0) and the fixed-function pipeline as Metal shading language.
 // Buffers: 0 constants c[], 1 uniforms, 2 fixed-function uniforms; vertex data from 8 on. The vertex data arrives through [[stage_in]].
 #include "shader.h"
 #include <cstdarg>
@@ -31,11 +31,21 @@ static int length(uint32_t t, int major, int minor) {
 }
 static int rtype(uint32_t t) { return (t >> 28 & 7) | (t >> 8 & 0x18); }
 
+// A value that goes from the vertex shader to the pixel shader, by its use. Empty: one that is not carried.
+static string vary(const ShaderInfo::Io &i, bool pixel) {
+    if (i.usage == 5 && i.index < 10) return "t" + std::to_string(i.index);
+    if (i.usage == 10 && i.index < 2) return "d" + std::to_string(i.index);
+    if (i.usage == 11) return "fog";
+    if (!pixel && i.usage == 0) return "pos";
+    if (!pixel && i.usage == 4) return "psize";
+    return "";
+}
+
 ShaderInfo shader_scan(const uint32_t *p) {
     ShaderInfo s; const uint32_t *b = p;
     uint32_t v = *p++;
     s.pixel = v >> 16 == 0xffff; s.major = v >> 8 & 255; s.minor = v & 255;
-    if ((v >> 16 != 0xffff && v >> 16 != 0xfffe) || s.major < 1 || s.major > 2) return s;
+    if ((v >> 16 != 0xffff && v >> 16 != 0xfffe) || s.major < 1 || s.major > 3) return s;
     while (*p != 0xffff) {
         unsigned op = *p & 0xffff; int n = length(*p, s.major, s.minor); const uint32_t *a = p + 1;
         p += n + 1;
@@ -43,7 +53,9 @@ ShaderInfo shader_scan(const uint32_t *p) {
         if (op == 0xfffe || op == 0xfffd || op == NOP) continue;
         if (op == DCL) {
             int t = rtype(a[1]), r = a[1] & 0x7ff;
-            if (t == R_SAMPLER) { s.samplers |= 1 << r; s.type[r] = a[0] >> 27 & 15; } else if (!s.pixel) s.in.push_back({uint8_t(a[0] & 31), uint8_t(a[0] >> 16 & 15), uint8_t(r)});
+            if (t == R_SAMPLER) { s.samplers |= 1 << r; s.type[r] = a[0] >> 27 & 15; }
+            else if (s.major == 3 && t == (s.pixel ? R_INPUT : R_TEXOUT)) { ShaderInfo::Io i = {uint8_t(a[0] & 31), uint8_t(a[0] >> 16 & 15), uint8_t(r), uint8_t(a[1] >> 16 & 15)}; if (vary(i, s.pixel).empty()) return s; if (i.usage == 4) s.writes_psize = true; s.io.push_back(i); }
+            else if (!s.pixel) s.in.push_back({uint8_t(a[0] & 31), uint8_t(a[0] >> 16 & 15), uint8_t(r)});
             continue;
         }
         if (op == DEF) { ShaderInfo::Def d; d.reg = a[0] & 0x7ff; memcpy(d.v, a + 1, 16); s.defs.push_back(d); continue; }
@@ -57,6 +69,7 @@ ShaderInfo shader_scan(const uint32_t *p) {
             if (t == R_CONST) { int m = op >= M4x4 && op <= M3x2 && k == 2 ? (op == M4x4 || op == M3x4 ? 4 : op == M3x2 ? 2 : 3) : 1; if (a[k] & 0x2000) s.relative = true; if (r + m > s.nconst) s.nconst = r + m; }
             if (!s.pixel && t == R_RAST && k == 0) { if (r == 1) s.writes_fog = true; if (r == 2) s.writes_psize = true; }
             if (s.pixel && t == R_DEPTH) s.writes_depth = true;
+            if (s.pixel && t == R_MISC && r == 1) return s;                // which side faces us
         }
     }
     if (s.relative) s.nconst = 256;
@@ -78,16 +91,20 @@ struct VUni { float4 half_; float4 plane[6]; int4 i[16]; float4 fog; float4 psiz
 struct Light { float4 pos, dir, diffuse, specular, ambient, att, spot; };
 struct FVUni { float4x4 wv[4]; float4 nrm[3]; float4x4 proj; float4x4 tex[8]; float4 ambient, md, ma, ms, me; float4 vp; float4 scale; Light light[8]; };
 struct PUni { float4 fogcolor; float4 fog; float4 ref; float4 factor; float4 bump[8]; float4 lum[8]; int4 i[16]; uint b; };
-struct FI { float4 pos [[position]]; float4 d0 [[user(d0)]]; float4 d1 [[user(d1)]]; float4 t0 [[user(t0)]]; float4 t1 [[user(t1)]]; float4 t2 [[user(t2)]]; float4 t3 [[user(t3)]]; float4 t4 [[user(t4)]]; float4 t5 [[user(t5)]]; float4 t6 [[user(t6)]]; float4 t7 [[user(t7)]]; float fog [[user(fog)]]; };
+struct FI { float4 pos [[position]]; float4 d0 [[user(d0)]]; float4 d1 [[user(d1)]]; float4 t0 [[user(t0)]]; float4 t1 [[user(t1)]]; float4 t2 [[user(t2)]]; float4 t3 [[user(t3)]]; float4 t4 [[user(t4)]]; float4 t5 [[user(t5)]]; float4 t6 [[user(t6)]]; float4 t7 [[user(t7)]]; float fog [[user(fog)]];
+#ifdef SM3
+  float4 t8 [[user(t8)]]; float4 t9 [[user(t9)]];
+#endif
+};
 static inline float rcp_(float x) { return x == 0 ? FLT_MAX : 1 / x; }
 static inline float rsq_(float x) { return x == 0 ? FLT_MAX : rsqrt(abs(x)); }
 static inline float log_(float x) { return x == 0 ? -FLT_MAX : log2(abs(x)); }
 static inline float4 lit_(float4 s) { float4 r = float4(1, 0, 0, 1); if (s.x > 0) { r.y = s.x; if (s.y > 0) r.z = pow(s.y, clamp(s.w, -127.9961f, 127.9961f)); } return r; }
 static inline float3 nrm_(float3 v) { float d = dot(v, v); return d == 0 ? float3(0) : v * rsqrt(d); }
 )";
-static string vout(bool points, bool clip) {
+static string vout(bool points, bool clip, bool more = false) {
     string s = "struct VO { float4 pos [[position, invariant]]; float4 d0 [[user(d0)]]; float4 d1 [[user(d1)]]; ";
-    for (int k = 0; k < 8; k++) s += fmt("float4 t%d [[user(t%d)]]; ", k, k);
+    for (int k = 0; k < (more ? 10 : 8); k++) s += fmt("float4 t%d [[user(t%d)]]; ", k, k);
     s += "float fog [[user(fog)]]; ";
     if (points) s += "float psize [[point_size]]; ";
     if (clip) s += "float clip [[clip_distance]] [6]; ";
@@ -117,6 +134,7 @@ struct Tr {
         case R_COLOR: return fmt("oC%d", r);
         case R_DEPTH: return "oDepth";
         case R_LOOP: return "float4(aL)";
+        case R_MISC: return "float4(floor(in.pos.xy), 0, 0)";
         case R_BOOL: for (auto &d : si.defb) if (d.first == r) return d.second ? "true" : "false"; return fmt("((u.b >> %d & 1u) != 0)", r);
         }
         return "float4(0)";
@@ -228,6 +246,9 @@ struct Tr {
                 else if (si.major == 1) { x = S0(); put(d, samp(dn, x)); }
                 else { x = S0(); int s = a[2] & 0x7ff; int c = t >> 16 & 3; put(d, val(0x80000000u | (a[2] & 0x00ff0000) | R_SAMPLER << 0, 0).empty() ? "" : c == 1 ? samp(s, fmt("(%s) / (%s).w", x.c_str(), x.c_str())) : c == 2 ? samp(s, x, fmt(", bias((%s).w)", x.c_str()).c_str()) : samp(s, x)); }
                 break;
+            case TEXLDD: { x = S0(); int s = a[2] & 0x7ff, ty = si.type[s]; q = a + 3; y = S0(); z = S0(); const char *sw = ty == 3 || ty == 4 ? ".xyz" : ".xy"; put(d, samp(s, x, fmt(", gradient%s((%s)%s, (%s)%s)", ty == 3 ? "cube" : ty == 4 ? "3d" : "2d", y.c_str(), sw, z.c_str(), sw).c_str())); break; }
+            case DSX: put(d, "dfdx(" + S0() + ")"); break;
+            case DSY: put(d, "dfdy(" + S0() + ")"); break;
             case TEXLDL: x = S0(); put(d, samp(a[2] & 0x7ff, x, fmt(", level((%s).w)", x.c_str()).c_str())); break;
             case TEXBEM: case TEXBEML: x = S0(); o("{ float4 b_ = i%d; b_.xy += u.bump[%d].xy * (%s).x + u.bump[%d].zw * (%s).y;", dn, dn, x.c_str(), dn, x.c_str()); y = samp(dn, "b_"); if (op == TEXBEML) y = "(" + y + fmt(") * saturate((%s).z * u.lum[%d].x + u.lum[%d].y)", x.c_str(), dn, dn); put(d, y); o("}"); break;
             case TEXREG2AR: x = S0(); put(d, samp(dn, "(" + x + ").wxyz")); break;
@@ -260,24 +281,31 @@ struct Tr {
 static const char *VEND = R"(  o.pos = oPos; o.d0 = saturate(oD0); o.d1 = saturate(oD1); o.fog = oFog.x;
   o.t0 = oT0; o.t1 = oT1; o.t2 = oT2; o.t3 = oT3; o.t4 = oT4; o.t5 = oT5; o.t6 = oT6; o.t7 = oT7;
 )";
+static const char *texname(int t) { return t == 3 ? "texturecube<float>" : t == 4 ? "texture3d<float>" : "texture2d<float>"; }
 string shader_vertex(const uint32_t *code, const ShaderInfo &si, const VKey &k) {
-    Tr t(si); string s = HEAD; s += vout(k.points, k.clip);
+    Tr t(si); const bool three = si.major == 3; string s = HEAD; s += vout(k.points, k.clip, three);
     s += "struct VI {";
     for (auto &i : si.in) s += fmt(" %s a%d [[attribute(%d)]];", k.sint >> i.reg & 1 ? "int4" : k.uint_ >> i.reg & 1 ? "uint4" : "float4", i.reg, i.reg);
     s += " };\n#define CR(n) c[clamp(int(n), 0, 255)]\n";
-    s += fmt("vertex VO vs(%sconstant float4 *c [[buffer(0)]], constant VUni &u [[buffer(1)]]) {\n  VO o; int4 a0 = 0; int aL = 0; (void)a0; (void)aL;\n", si.in.empty() ? "" : "VI in [[stage_in]], ");
-    for (int r = 0; r < 12; r++) s += fmt("  float4 r%d = 0;", r);
+    string tex; for (int j = 0; j < 4; j++) if (si.samplers >> j & 1) tex += fmt(", %s tx%d [[texture(%d)]], sampler sm%d [[sampler(%d)]]", texname(si.type[j]), j, j, j, j);
+    s += fmt("vertex VO vs(%sconstant float4 *c [[buffer(0)]], constant VUni &u [[buffer(1)]]%s) {\n  VO o; int4 a0 = 0; int aL = 0; (void)a0; (void)aL;\n", si.in.empty() ? "" : "VI in [[stage_in]], ", tex.c_str());
+    for (int r = 0; r < (three ? 32 : 12); r++) s += fmt("  float4 r%d = 0;", r);
     s += "\n  float4 oPos = 0, oFog = 1, oPts = u.psize.x, oD0 = 1, oD1 = 0, oT0 = 0, oT1 = 0, oT2 = 0, oT3 = 0, oT4 = 0, oT5 = 0, oT6 = 0, oT7 = 0;\n";
+    if (three) s += "  float4 oT8 = 0, oT9 = 0, oT10 = 0, oT11 = 0;\n";
     for (auto &i : si.in) s += fmt("  float4 v%d = float4(in.a%d);\n", i.reg, i.reg);
     for (auto &d : si.defs) s += fmt("  const float4 k%d = float4(%#.9gf, %#.9gf, %#.9gf, %#.9gf);\n", d.reg, d.v[0], d.v[1], d.v[2], d.v[3]);
     if (!t.body(code)) return "";
-    s += t.o.s; s += VEND;
+    s += t.o.s;
+    if (!three) s += VEND;
+    else {                                                   // each output by its use; colours are not limited here
+        s += "  o.pos = 0; o.d0 = 1; o.d1 = 0; o.fog = 1;\n"; for (int j = 0; j < 10; j++) s += fmt("  o.t%d = 0;", j);
+        for (auto &i : si.io) { string v = vary(i, false), m = Tr::mask(i.mask << 16); if (v == "psize") s += fmt("  oPts = oT%d%s;\n", i.reg, m.empty() ? "" : m.substr(0, 2).c_str()); else if (v == "fog") s += fmt("  o.fog = oT%d.%c;\n", i.reg, m.empty() ? 'x' : m[1]); else s += fmt("  o.%s%s = oT%d%s;%s\n", v.c_str(), m.c_str(), i.reg, m.c_str(), v == "pos" ? " oPos = o.pos;" : ""); }
+    }
     if (k.points) s += "  o.psize = clamp(oPts.x, u.psize.y, u.psize.z);\n";
     if (k.clip) for (int j = 0; j < 6; j++) s += k.clip >> j & 1 ? fmt("  o.clip[%d] = dot(oPos, u.plane[%d]);\n", j, j) : fmt("  o.clip[%d] = 1;\n", j);
     return s + "  o.pos.xyz += u.half_.xyz * o.pos.w;\n  return o;\n}\n";
 }
 
-static const char *texname(int t) { return t == 3 ? "texturecube<float>" : t == 4 ? "texture3d<float>" : "texture2d<float>"; }
 static string pixel_open(const PKey &k, uint32_t samplers, const uint8_t *type, bool depth) {
     string s = HEAD;
     if (depth) s += "struct PO { float4 c [[color(0)]]; float z [[depth(any)]]; };\n";
@@ -299,11 +327,16 @@ static string pixel_close(const PKey &k, bool depth) {
     }
     return s + (depth ? "  PO o_; o_.c = oC0; o_.z = oDepth.x; return o_;\n}\n" : "  return oC0;\n}\n");
 }
-string shader_pixel(const uint32_t *code, const ShaderInfo &si, const PKey &k) {
-    Tr t(si); t.pk = &k; string s = pixel_open(k, si.samplers, si.type, si.writes_depth);
+string shader_pixel(const uint32_t *code, const ShaderInfo &si, const PKey &key) {
+    PKey k = key; const bool three = si.major == 3; if (three) k.fog = 0;      // version 3 does its own fog
+    Tr t(si); t.pk = &k; string s = (three ? "#define SM3\n" : "") + pixel_open(k, si.samplers, si.type, si.writes_depth);
     s.insert(s.find("fragment"), "#define DZ(x) ((x) * rcp_((x).z))\n#define DW(x) ((x) * rcp_((x).w))\n");
     for (int j = 0; j < (si.major == 1 ? 6 : 32); j++) s += fmt("  float4 r%d = 0;", j);
-    s += "\n  float4 v0 = saturate(in.d0), v1 = saturate(in.d1), oC0 = 0, oC1 = 0, oC2 = 0, oC3 = 0, oDepth = 0;\n";
+    if (three) {
+        s += "\n "; for (int j = 0; j < 10; j++) s += fmt(" float4 v%d = 0;", j);
+        for (auto &i : si.io) { string v = vary(i, true), m = Tr::mask(i.mask << 16); s += v == "fog" ? fmt("\n  v%d%s = in.fog;", i.reg, m.c_str()) : fmt("\n  v%d%s = in.%s%s;", i.reg, m.c_str(), v.c_str(), m.c_str()); }
+    } else s += "\n  float4 v0 = saturate(in.d0), v1 = saturate(in.d1);";
+    s += "\n  float4 oC0 = 0, oC1 = 0, oC2 = 0, oC3 = 0, oDepth = 0;\n";
     for (int j = 0; j < 8; j++) s += si.major == 1 && si.minor < 4 ? fmt("  float4 i%d = in.t%d, t%d = 0;\n", j, j, j) : fmt("  float4 t%d = in.t%d;\n", j, j);
     for (auto &d : si.defs) s += fmt("  const float4 k%d = float4(%#.9gf, %#.9gf, %#.9gf, %#.9gf);\n", d.reg, d.v[0], d.v[1], d.v[2], d.v[3]);
     if (!t.body(code)) return "";
@@ -356,7 +389,7 @@ string fixed_vertex(const FVKey &k) {                        // attributes: 0 po
     }
     s += "  o.d0 = oD0; o.d1 = oD1; o.fog = oFog;\n"; for (int j = 0; j < 8; j++) s += fmt("  o.t%d = oT[%d];", j, j); s += "\n";
     if (k.points) { s += string("  float ps_ = ") + (k.psize ? "in.ps" : "u.psize.x") + ";\n"; if (k.pscale) s += "  { float d = length(p.xyz); ps_ = f.vp.w == 0 ? ps_ : ps_ / f.vp.w * rsq_(f.scale.x + d * (f.scale.y + d * f.scale.z)); }\n"; s += "  o.psize = clamp(ps_, u.psize.y, u.psize.z);\n"; }
-    if (k.clip) for (int j = 0; j < 6; j++) s += k.clip >> j & 1 ? fmt("  o.clip[%d] = dot(o.pos, u.plane[%d]);\n", j, j) : fmt("  o.clip[%d] = 1;\n", j);
+    if (k.clip) for (int j = 0; j < 6; j++) s += k.clip >> j & 1 ? fmt("  o.clip[%d] = dot(%s, u.plane[%d]);\n", j, k.rhw ? "o.pos" : "float4(p.xyz, 1)", j) : fmt("  o.clip[%d] = 1;\n", j);
     return s + "  o.pos.xyz += u.half_.xyz * o.pos.w;\n  return o;\n}\n";
 }
 

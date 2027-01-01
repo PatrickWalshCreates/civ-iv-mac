@@ -143,10 +143,28 @@ API(ole32, StringFromCLSID, 2) {
 }
 API(ole32, CreateBindCtx, 2) { w32(a[1], 0); return 0x80004001; }
 API(ole32, CreateStreamOnHGlobal, 3) { logf_("[com] CreateStreamOnHGlobal"); w32(a[2], 0); return 0x80004001; }
+static u32 ftm_add(Ctx *c, u32 *a) { u32 n = r32(a[0] + 4) + 1; w32(a[0] + 4, n); return n; }
+// Windows' picture reader, as far as an add-on reads a PNG or BMP with it: factory, stream, decoder, frame and converter are one kind of object, as the
+// methods used lie in different places of their tables. Words: table, references, data, length.
+bool mac_image(const u8 *d, u32 n, u32 *w, u32 *h, u8 *o, u32 stride, u32 size);
+static u32 wic_new(u32 from);
+static u32 wic_rel(Ctx *c, u32 *a) { u32 n = r32(a[0] + 4) - 1; w32(a[0] + 4, n); if (!n) { gfree(r32(a[0] + 8)); gfree(a[0]); } return n; }
+static u32 wic_make(Ctx *c, u32 *a) { w32(a[1], wic_new(0)); return 0; }                    // CreateStream, CreateFormatConverter
+static u32 wic_mem(Ctx *c, u32 *a) { u32 p = galloc(a[2] + 1); if (!p) return 0x8007000e; memcpy(P(p), P(a[1]), a[2]); gfree(r32(a[0] + 8)); w32(a[0] + 8, p); w32(a[0] + 12, a[2]); return 0; }
+static u32 wic_dec(Ctx *c, u32 *a) { u32 w, h; if (!a[1] || !mac_image(P(r32(a[1] + 8)), r32(a[1] + 12), &w, &h, NULL, 0, 0)) { w32(a[4], 0); return 0x88982f07; } w32(a[4], wic_new(a[1])); return 0; }
+static u32 wic_frame(Ctx *c, u32 *a) { w32(a[2], a[1] ? 0 : wic_new(a[0])); return a[1] ? 0x80070057 : 0; }
+static u32 wic_conv(Ctx *c, u32 *a) { static const u8 bgra[16] = {0x24, 0xc3, 0xdd, 0x6f, 3, 0x4e, 0xfe, 0x4b, 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 15}; if (memcmp(P(a[2]), bgra, 16)) return 0x88982f80; u32 t[3] = {a[0], r32(a[1] + 8), r32(a[1] + 12)}; return wic_mem(c, t); }
+static u32 wic_size(Ctx *c, u32 *a) { u32 w, h; if (!mac_image(P(r32(a[0] + 8)), r32(a[0] + 12), &w, &h, NULL, 0, 0)) return 0x80004005; w32(a[1], w); w32(a[2], h); return 0; }
+static u32 wic_copy(Ctx *c, u32 *a) { u32 w, h; return a[1] || !mac_image(P(r32(a[0] + 8)), r32(a[0] + 12), &w, &h, P(a[4]), a[2], a[3]) ? 0x80004005 : 0; }
+static u32 wic_new(u32 from) {
+    static u32 vt; if (!vt) { vt = galloc(4 * 40); memset(P(vt), 0, 160); static const struct { int at, n; HostFn f; } m[] = {{1, 1, ftm_add}, {2, 1, wic_rel}, {3, 3, wic_size}, {4, 5, wic_dec}, {7, 5, wic_copy}, {8, 8, wic_conv}, {10, 2, wic_make}, {13, 3, wic_frame}, {14, 2, wic_make}, {16, 3, wic_mem}}; for (u32 k = 0; k < sizeof m / sizeof *m; k++) w32(vt + 4 * m[k].at, thunk("WIC", m[k].n, m[k].f)); }
+    u32 o = galloc(16); w32(o, vt); w32(o + 4, 1); w32(o + 8, 0); w32(o + 12, 0); if (from) { u32 t[3] = {o, r32(from + 8), r32(from + 12)}; wic_mem(NULL, t); } return o;
+}
 API(ole32, CoCreateInstance, 5) {                            // XML documents, from the game's own msxml3
     u32 cl = a[0];
     logf_("[com] create {%08X-%04X-%04X}", r32(cl), r16(cl + 4), r16(cl + 6));
     w32(a[4], 0);
+    if (r32(a[3]) == 0xec5ec8a9) { w32(a[4], wic_new(0)); return 0; }
     static const u8 fid[16] = {1, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
     Module *m = module_load("msxml3.dll");
     u32 get = m ? module_proc(m, "DllGetClassObject") : 0;
@@ -161,7 +179,6 @@ API(ole32, CoCreateInstance, 5) {                            // XML documents, f
 }
 // The free-threaded marshaler: an IUnknown that answers for itself. Nothing is marshalled here.
 static u32 ftm_qi(Ctx *c, u32 *a) { static const u8 unk[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46}; if (memcmp(P(a[1]), unk, 16)) { w32(a[2], 0); return 0x80004002; } w32(a[2], a[0]); w32(a[0] + 4, r32(a[0] + 4) + 1); return 0; }
-static u32 ftm_add(Ctx *c, u32 *a) { u32 n = r32(a[0] + 4) + 1; w32(a[0] + 4, n); return n; }
 static u32 ftm_rel(Ctx *c, u32 *a) { u32 n = r32(a[0] + 4) - 1; w32(a[0] + 4, n); if (!n) gfree(a[0]); return n; }
 API(ole32, CoCreateFreeThreadedMarshaler, 2) {
     static u32 vt; if (!vt) { vt = galloc(12); w32(vt, thunk("FTM.QueryInterface", 3, ftm_qi)); w32(vt + 4, thunk("FTM.AddRef", 1, ftm_add)); w32(vt + 8, thunk("FTM.Release", 1, ftm_rel)); }
@@ -246,6 +263,7 @@ static const char *special(u32 k) {
 static void make_special(const char *w) { char h[1200]; host_path(w, h, sizeof h); mkdir(h, 0755); }
 API(shell32, SHGetSpecialFolderPathA, 4) { const char *p = special(a[2]); make_special(p); strcpy(S(a[1]), p); return 1; }
 API(shell32, SHGetSpecialFolderPathW, 4) { const char *p = special(a[2]); make_special(p); put_w(p, P(a[1]), 260); return 1; }
+API(shell32, SHGetFolderPathW, 5) { const char *p = special(a[1]); make_special(p); put_w(p, P(a[4]), 260); return 0; }
 API(shell32, SHGetFolderPathA, 5) { const char *p = special(a[1]); make_special(p); strcpy(S(a[4]), p); return 0; }
 API(shell32, ShellExecuteA, 6) { const char *s = S(a[2]); if (s && (!strncasecmp(s, "http://", 7) || !strncasecmp(s, "https://", 8))) mac_open_url(s); else logf_("[shell] not opened: %s", s ? s : ""); return 42; }
 API(shell32, DragAcceptFiles, 2) { return 0; }

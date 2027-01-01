@@ -22,6 +22,11 @@ static void setup(int k, int r) {
     uint32_t f = 2 | 0x200 | (rnd() & 0x8c5); memcpy(st + 16, &f, 4);
     for (int j = 0; j < 1024; j++) { uint32_t v = rnd() % 4 ? 0x41414141 * (rnd() % 8 != 0) : val(); memcpy(buf + 4 * j, &v, 4); }
     for (int j = 0; j < 2; j++) { static const double s[] = {0, -0.0, 1, -1, 0.5, 2.5, 1e10, -3.75, INFINITY, 1e-3}; double d = rnd() % 2 ? s[rnd() % 10] : ((double)rnd() - 1e9) / (1 + rnd() % 100000); if (j && rnd() % 5 == 0) memcpy(&d, buf + 64, 8); memcpy(buf + 64 + 8 * j, &d, 8); }
+    for (int j = 0; j < 8; j++) {                         // for xmm1 and xmm2
+        static const float s[] = {0, -0.0f, 1, -1, 0.5f, 2.5f, 1e10f, -3.75f, INFINITY, NAN, 1e-3f, -3e9f}; float v = rnd() % 2 ? s[rnd() % 12] : ((int)(rnd() % 200000) - 100000) / 64.0f; double d = v;
+        if (r % 3 == 0) memcpy(buf + 128 + 4 * j, &v, 4); else if (r % 3 == 1) { if (j < 4) memcpy(buf + 128 + 8 * j, &d, 8); } else { uint32_t w = rnd() % 4 ? rnd() * 2654435761u : val(); memcpy(buf + 128 + 4 * j, &w, 4); }
+        if (j == 7 && rnd() % 4 == 0) memcpy(buf + 144, buf + 128, 16);
+    }
     float g = rnd() % 4 ? ((int)(rnd() % 4000) - 2000) / 4.0f : rnd() % 2 ? 1e11f : -7e9f; memcpy(buf + 88, &g, 4);
 }
 #define SIZE (32 + 4096)
@@ -68,6 +73,7 @@ int main(int n, char **v) {
             for (int j = 0; j < 4096 && !what; j++) if (want[32 + j] != buf[j]) {
                 double x, y; int o = j & ~7; memcpy(&x, want + 32 + o, 8); memcpy(&y, buf + o, 8);
                 if (o >= 64 && o < 88 && ((isnan(x) && isnan(y)) || fabs(x - y) <= fabs(x) * 4e-16)) { j = o + 7; continue; }
+                if (j >= 160 && j < 192) { float p, q; int l = j & ~3; memcpy(&p, want + 32 + l, 4); memcpy(&q, buf + l, 4); if ((isnan(x) && isnan(y)) || (isnan(p) && isnan(q))) continue; }   // which NaN is open
                 if (j >= 100 && j < 110) continue;       // 80-bit format
                 what = "memory"; snprintf(t, 200, "at %d want %02x got %02x (%.17g %.17g)", j, want[32 + j], buf[j], x, y);
             }

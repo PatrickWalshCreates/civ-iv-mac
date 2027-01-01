@@ -59,6 +59,7 @@ void guest_run_main(void) {
     guest_lock();
     Module *m = module_load(modules[0].name);
     if (!m) fatal("the game is not in %s", game_dir);
+    extern bool d3d_sm3; d3d_sm3 = module_load("d3d9.dll") != NULL;                            // an add-on next to the game: before the first thread, as it has data for each
     cur = ctx_new(r32(m->base + r32(m->base + 0x3c) + 24 + 72));
     modules_start();
     u32 r = guest_call(m->entry, 0);
