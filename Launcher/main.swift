@@ -123,13 +123,9 @@ struct LauncherView: View {
     }
 }
 
-struct GameControls: View {
-    let title: Title
+/// How far the build is, or what it waits for. Also on the Mods page, where adding a mod can start one.
+struct BuildStatus: View {
     @ObservedObject var library: Library
-    @ObservedObject var settings: Settings
-    @ObservedObject var view: ViewState
-    @ObservedObject var mods: Mods
-
     @ViewBuilder var body: some View {
         if library.activity == .building {
             HStack(spacing: 16) {
@@ -146,6 +142,20 @@ struct GameControls: View {
                 Text("Building needs Apple’s free Command Line Tools.\nInstall them, and the build starts by itself.").font(.system(size: 13)).foregroundStyle(.white.opacity(0.9))
                 Button("Cancel") { library.cancel() }.controlSize(.large)
             }
+        }
+    }
+}
+
+struct GameControls: View {
+    let title: Title
+    @ObservedObject var library: Library
+    @ObservedObject var settings: Settings
+    @ObservedObject var view: ViewState
+    @ObservedObject var mods: Mods
+
+    @ViewBuilder var body: some View {
+        if library.activity == .building || library.activity == .needsTools {
+            BuildStatus(library: library)
         } else if library.built.contains(title.id) {
             HStack(spacing: 12) {
                 BigButton(text: library.activity == .playing(title.id) ? "Playing" : "Play", icon: "play.fill") { play() }.frame(width: 220).keyboardShortcut(.defaultAction)
@@ -273,6 +283,9 @@ struct Controls: View {
         case "building": library.activity = .building; library.progress = 0.62; library.step = "Translating the games for Apple silicon"
         case "tools": library.activity = .needsTools
         case "mods": mods.pretend(); view.mods = true
+        case "mods-building", "mods-tools":
+            mods.pretend(state: .build); view.mods = true
+            library.activity = argument(3) == "mods-tools" ? .needsTools : .building; library.progress = 0.62; library.step = "Translating the games for Apple silicon"
         case "mod": mods.pretend()
         case "problem": library.problem = "The installer has a second file, “setup_civilization4_complete_2.0.0.4-1.bin”. Put it in the same folder and try again."
         case "controls": write(Controls().background(Palette.panel), CGSize(width: 520, height: 520), 2, arguments[2]); settings.game = before; exit(0)

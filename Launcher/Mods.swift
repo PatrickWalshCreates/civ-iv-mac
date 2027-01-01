@@ -200,10 +200,10 @@ enum ModFiles {
     }
 
     /// For pictures of the window (--shot).
-    func pretend() {
+    func pretend(state: Mod.State = .ready) {
         turn += 1
         all = ["bts": [Mod(name: "Realism Invictus", own: false, library: true), Mod(name: "Caveman2Cosmos", own: false, library: true, state: .build), Mod(name: "Old Library Mod", own: false, library: true, state: .never), Mod(name: "Better Maps", own: false)] + ModFiles.own["bts"]!.sorted().map { Mod(name: $0, own: true) }, "civ4": ModFiles.own["civ4"]!.sorted().map { Mod(name: $0, own: true) }]
-        chosen = ["bts": "Realism Invictus"]; addons = ["bts": Addon(name: "GraphicsUpgrade-1.0.6")]
+        chosen = ["bts": "Realism Invictus"]; addons = ["bts": Addon(name: "GraphicsUpgrade-1.0.6", state: state)]
     }
 }
 
@@ -214,6 +214,7 @@ struct ModsPage: View {
     @ObservedObject var library: Library
     let back: () -> Void
     private var list: [Mod] { mods.all[title.id] ?? [] }
+    private var building: Bool { library.activity == .building }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
@@ -222,7 +223,7 @@ struct ModsPage: View {
                 Spacer()
                 if let working = mods.working { ProgressView().controlSize(.small); Text(working).lineLimit(1) }
                 Button("Show Folder") { mods.reveal(title) }
-                Button("Add Mod…", action: choose).disabled(mods.working != nil)
+                Button("Add Mod…", action: choose).disabled(mods.working != nil || library.busy)
             }.controlSize(.large)
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
@@ -234,22 +235,23 @@ struct ModsPage: View {
                     heading("Graphics add-on")
                     if let addon = mods.addons[title.id] { row(addon) } else { Text("Some downloads improve the graphics and work with every mod. They have a d3d9.dll in them, and go here the same way.").foregroundStyle(.white.opacity(0.7)).padding(.vertical, 8).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true) }
                     if !own.isEmpty { heading("Came with the game"); ForEach(own) { row($0) } }
-                }.padding(10)
+                }.padding(10).disabled(library.busy)
             }.background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.black.opacity(0.35)))
-            Text("Civ IV plays one mod at a time. Mods that change the program file itself can’t do that here, but the rest of such a mod can still work.")
-                .font(.system(size: 12)).foregroundStyle(.white.opacity(0.75)).fixedSize(horizontal: false, vertical: true)
-        }.padding(.horizontal, 28).padding(.vertical, 20).disabled(library.busy)
+            if building || library.activity == .needsTools { BuildStatus(library: library) }
+            else { Text("Civ IV plays one mod at a time. Mods that change the program file itself can’t do that here, but the rest of such a mod can still work.")
+                .font(.system(size: 12)).foregroundStyle(.white.opacity(0.75)).fixedSize(horizontal: false, vertical: true) }
+        }.padding(.horizontal, 28).padding(.vertical, 20)
     }
     private func heading(_ text: String) -> some View { Text(text).font(.headline).foregroundStyle(Palette.gold).padding(.top, 10).padding(.leading, 4) }
     private func row(_ addon: Addon) -> some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(addon.name).font(.system(size: 14, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                if addon.state == .build { Text("Has to be built into the game first").font(.caption).foregroundStyle(Palette.gold) }
+                if addon.state == .build { Text(building ? "Being built into the game now" : "Has to be built into the game first").font(.caption).foregroundStyle(Palette.gold) }
                 if addon.state == .never { Text("Can’t be translated, so the game starts without it").font(.caption).foregroundStyle(Palette.gold) }
             }
             Spacer(minLength: 0)
-            if addon.state == .build { Button("Build Now") { mods.rebuild() } }
+            if addon.state == .build, !library.busy { Button("Build Now") { mods.rebuild() } }
             Toggle("Use \(addon.name)", isOn: Binding(get: { addon.on && addon.state != .never }, set: { mods.turn($0, for: title) })).labelsHidden().toggleStyle(.switch).tint(Palette.gold).disabled(addon.state == .never)
             Menu {
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([title.home.appendingPathComponent(AddonFiles.file)]) }
@@ -265,14 +267,14 @@ struct ModsPage: View {
                     Image(systemName: on ? "largecircle.fill.circle" : "circle").font(.system(size: 16)).foregroundStyle(on ? Palette.gold : .white.opacity(0.5)).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(mod?.name ?? "No mod").font(.system(size: 14, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                        if mod?.state == .build { Text("Brings its own game library, which has to be built in first").font(.caption).foregroundStyle(Palette.gold) }
+                        if mod?.state == .build { Text(building ? "Its game library is being built in now" : "Brings its own game library, which has to be built in first").font(.caption).foregroundStyle(Palette.gold) }
                         if mod?.state == .never { Text("Its game library can’t be translated, so this mod can’t be played here").font(.caption).foregroundStyle(Palette.gold) }
                     }
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).disabled(!usable).accessibilityAddTraits(on ? .isSelected : [])
             if let mod {
-                if mod.state == .build { Button("Build Now") { mods.rebuild() } }
+                if mod.state == .build, !library.busy { Button("Build Now") { mods.rebuild() } }
                 Menu {
                     Button("Show in Finder") { mods.reveal(title, mod) }
                     if !mod.own { Button("Move to Trash") { mods.remove(mod, from: title) } }
