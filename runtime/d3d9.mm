@@ -700,3 +700,12 @@ API(d3d9, Direct3DCreate9, 1) { if (!vtables[0]) tables(); Object *o = new Objec
 API(d3d9, DebugSetMute, 1) { return 0; }
 API(d3d9, D3DPERF_BeginEvent, 2) { return 0; }
 API(d3d9, D3DPERF_EndEvent, 0) { return 0; }
+API(d3d9, D3DPERF_SetMarker, 2) { return 0; }
+API(d3d9, D3DPERF_SetRegion, 2) { return 0; }
+API(d3d9, D3DPERF_QueryRepeatFrame, 0) { return 0; }
+API(d3d9, D3DPERF_SetOptions, 1) { return 0; }
+API(d3d9, D3DPERF_GetStatus, 0) { return 0; }
+// A graphics add-on exports these whether or not they are here, and passes calls on. D3DX asks for the validator when it
+// compiles a shader, and does without one if it gets none.
+API(d3d9, Direct3DShaderValidatorCreate9, 0) { return 0; }
+API(d3d9, Direct3DCreate9Ex, 2) { if (a[1]) w32(a[1], 0); return 0x8876086a; }   // D3DERR_NOTAVAILABLE

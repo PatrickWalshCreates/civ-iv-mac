@@ -16,9 +16,11 @@ def rva(n): return at + labels[n]
 label('main'); code += b'\xb8\x01\0\0\0\xc2\x0c\0'                                          # mov eax, 1; ret 12
 label('create')                                                                              # IDirect3D9 *Direct3DCreate9(version)
 code += b'\x68'; ref('path'); code += b'\xff\x15'; ref('iat0')                               # LoadLibraryA(path)
+code += b'\x50\x68'; ref('check'); code += b'\xff\x74\x24\x04\xff\x15'; ref('iat1')             # GetProcAddress(it, check), kept to call it:
+code += b'\xff\xd0\x58'                                                                     # a real add-on passes D3DX's call on without looking
 code += b'\x68'; ref('name'); code += b'\x50\xff\x15'; ref('iat1')                           # GetProcAddress(it, name)
 code += b'\xff\x74\x24\x04\xff\xd0\xc2\x04\0'                                                # push [esp+4]; call eax; ret 4
-for n, t in (('path', b'C:\\WINDOWS\\system32\\d3d9.dll'), ('name', b'Direct3DCreate9'), ('self', b'd3d9.dll'), ('kernel', b'KERNEL32.dll'), ('f0', b'\0\0LoadLibraryA'), ('f1', b'\0\0GetProcAddress')):
+for n, t in (('path', b'C:\\WINDOWS\\system32\\d3d9.dll'), ('name', b'Direct3DCreate9'), ('check', b'Direct3DShaderValidatorCreate9'), ('self', b'd3d9.dll'), ('kernel', b'KERNEL32.dll'), ('f0', b'\0\0LoadLibraryA'), ('f1', b'\0\0GetProcAddress')):
     code += bytes(-len(code) % 4); label(n); code += t + b'\0'
 code += bytes(-len(code) % 4)
 label('ilt'); code += struct.pack('<3I', rva('f0'), rva('f1'), 0)

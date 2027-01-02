@@ -35,7 +35,7 @@ the program file itself can't do that here: those patches are left out, and the 
 for itself, as a 32-bit Windows game does. Large mods can take a few minutes to load.
 
 Graphics add-ons are translated like the game itself. One has been tried:
-[GraphicsUpgrade](https://github.com/deliverator23/Civ4BTS-GraphicsUpgrade) 1.0.6 for Beyond the Sword. Its water, shadows and lighting work;
+[GraphicsUpgrade](https://github.com/deliverator23/Civ4BTS-GraphicsUpgrade) 1.0.6 for Beyond the Sword. Its water, shadows and lighting work, also with Realism Invictus;
 the parts that patch the program file are left out. Another add-on may need something of Windows that isn't here yet. If the game stops
 with one, the launcher offers to turn it off.
 
